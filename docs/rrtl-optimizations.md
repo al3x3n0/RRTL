@@ -1965,6 +1965,32 @@ state logic → BDD symbolic execution** (test generation, redundancy proofs, bo
 logic → the matrix engines**. Using a BDD to invert a CRC, or a matrix to model a decoder's control FSM, is in
 each case the wrong representation — and the engine that blows up tells you which side of the line you're on.
 
+### 4l.2 Sequential ATPG: test *sequences*, not test vectors
+
+Single-cycle ATPG (§4l) finds a test only when the fault is excited *and* observed in one tick. A fault buried
+in sequential logic needs a **sequence**: cycles to walk the machine into the state that excites the fault, then
+more to propagate the effect to an output. The unrolling gives it for free — build the detection function over
+N cycles by running a golden and a faulted machine in the *same BDD manager* over the *same per-cycle input
+variables*, and OR their output differences across all cycles; a satisfying assignment is the input *sequence*,
+false is undetectable-in-≤N.
+
+On the unlock FSM, a stuck-at-0 on the internal state `s2` (the "saw 1,0" state) is invisible for two cycles and
+only diverges at `unlock` on the third (`examples/sequential_atpg.rs`):
+
+| test length | result |
+|---|---|
+| 1 cycle | undetectable (fault not yet excited) |
+| 2 cycles | undetectable (excited, not yet propagated) |
+| 3 cycles | **detected — sequence `btn = 1,0,1`** |
+
+The concrete bit-parallel engine confirms it cycle-by-cycle (golden `unlock` asserts at cycle 3, the faulted
+lane never unlocks) — the same golden-vs-faulted-lane construction as the fault-sim campaign (§4g.15), now
+*driven by a symbolically generated sequence* rather than a supplied stimulus. This is the sequential-circuit
+generalization of the ATPG loop: symbolic unrolling **generates** the test sequence and proves the bound
+(undetectable in fewer cycles); the batch moat **grades** it. It also shows why the depth sweep matters — the
+same fault reports undetectable, undetectable, then detected as the horizon grows, so the *test length* is itself
+a result the engine discovers, not a parameter the user must guess.
+
 ## 5. Single-design latency: register-cone partitioning
 
 For the *other* axis (one massive design, billions of cycles), RRTL has a RepCut-style
