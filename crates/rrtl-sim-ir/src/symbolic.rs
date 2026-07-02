@@ -669,6 +669,46 @@ mod tests {
             "counterexample distinguishes sop from bug"
         );
     }
+
+    // Variable ordering: an n-bit equality comparator is linear (~3n) under an
+    // interleaved order and exponential under a blocked one — the classic BDD-size
+    // sensitivity, which bounds the symbolic engine's reach on control cones.
+    #[test]
+    fn symbolic_variable_ordering_size() {
+        let n = 8usize;
+        let mut design = Design::new();
+        {
+            let mut d = design.module("Eq");
+            let a: Vec<_> = (0..n).map(|k| d.input(&format!("a{k}"), uint(1))).collect();
+            let b: Vec<_> = (0..n).map(|k| d.input(&format!("b{k}"), uint(1))).collect();
+            let mut e = !(a[0].value() ^ b[0].value());
+            for k in 1..n {
+                e = e & !(a[k].value() ^ b[k].value());
+            }
+            let eq = d.output("eq", uint(1));
+            d.assign(eq, e);
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "Eq").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let idx = |name: &str| {
+            let h = compiled.find_module("Eq").unwrap().signals.iter().find(|s| s.name == name).unwrap().handle;
+            program.signal_index(h).unwrap()
+        };
+        let size = |order: &dyn Fn(usize, bool) -> u32| -> usize {
+            let mut s = SymbolicSimulator::new(&machine).unwrap();
+            for k in 0..n {
+                s.set_var(idx(&format!("a{k}")), order(k, true));
+                s.set_var(idx(&format!("b{k}")), order(k, false));
+            }
+            s.settle();
+            s.mgr.size(s.get(idx("eq")))
+        };
+        let interleaved = size(&|k, is_a| (2 * k + if is_a { 0 } else { 1 }) as u32);
+        let blocked = size(&|k, is_a| (if is_a { k } else { n + k }) as u32);
+        assert_eq!(interleaved, 3 * n, "interleaved order is linear (~3n)");
+        assert!(blocked > interleaved * 10, "blocked order blows up (exponential)");
+    }
 }
 
 #[cfg(test)]

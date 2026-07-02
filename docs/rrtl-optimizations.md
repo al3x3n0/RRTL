@@ -2012,6 +2012,29 @@ re-encode or retime a machine, then prove the observable behaviour is unchanged 
 covered it. It also sits cleanly on the regime line (§4l.1): both FSMs are control logic, so the miter BDDs stay
 small; the same miter on the linear crc would blow up, and belongs to the algebraic equivalence of §4i instead.
 
+### 4l.4 Variable ordering: the knob that sets the reach
+
+Everything above depends on the BDDs staying small, and for control logic the single biggest factor is *variable
+order*. The same function can be linear or exponential in BDD size purely from the order its variables are
+tested. The textbook case is an n-bit equality comparator `eq = AND_k (a_k == b_k)`, and this engine reproduces
+it exactly (`examples/bdd_ordering.rs`; order = which variable index each input is given):
+
+| n | interleaved (a₀,b₀,a₁,b₁,…) | blocked (a₀…aₙ, b₀…bₙ) | ratio |
+|---|---|---|---|
+| 4 | 12 | 45 | 4× |
+| 8 | 24 | 765 | 32× |
+| 12 | 36 | 12 285 | 341× |
+| 16 | **48** | **196 605** | **4095×** |
+
+Interleaved is exactly `3n` (compare each pair and forget it); blocked is `3·(2ⁿ−1)` (the comparator must
+*remember all n `a` bits* before it sees the first `b` bit, so the frontier is 2ⁿ wide). A tiny automatic chooser
+that builds the candidate orders and keeps the smallest picks interleaved — the static/structural ordering real
+BDD tools apply before falling back to dynamic sifting. This is the knob that decides whether a given control
+cone fits in memory, and it is **orthogonal to the linear-regime wall** (§4l.1): reordering turns an exponential
+comparator linear, but *no* order rescues a dense CRC system — that one is intrinsic to the function, not the
+representation, which is why it belongs to the matrix engines. Ordering sets how far the BDD engine reaches
+*within* its regime; the regime line sets where that regime ends.
+
 ## 5. Single-design latency: register-cone partitioning
 
 For the *other* axis (one massive design, billions of cycles), RRTL has a RepCut-style
