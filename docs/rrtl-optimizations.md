@@ -1465,6 +1465,20 @@ it connects directly to the observability-slicing story (§4j): what you observe
 None of these are ATPG-grade test sets — they are three-line toy stimuli — but they grade *all* 3,194 faults in
 a single batch sweep, which is the point: the moat turns "3,194 fault simulations" into one.
 
+**At AOT speed.** The campaigns above ran on the bit-parallel *interpreter* (where `set_force` was first built).
+The same mechanism now exists on the **bit-parallel AOT** — the ~96×-Verilator engine (§4g.4b) — as a second
+emitted entry point `tick_bp_force(st, fm, fv, ng, nc)`: per-lane force masks, applied branch-free as
+`v = (v & ~m) | (m & val)` after every comb store and register commit (the interpreter's exact clamp points, so
+faults excite and propagate identically). The unforced `tick_bp` is byte-identical to before — the pure batch
+path pays **nothing** — and dispatch selects the force variant only when faults are armed; `clear_forces`
+returns to the fast path. Multicore `tick_many_parallel` chunks the mask arrays alongside the group-major state.
+Validated three ways on the crc32 campaign (`examples/fault_sim_aot.rs`): golden lane bit-exact vs the
+fault-free scalar reference, **per-fault detection verdicts identical to the interpreter campaign**, and 100%
+coverage (the §4g.15 ground truth); a unit test additionally covers register faults, comb-wire faults, golden-
+lane isolation, and the post-`clear_forces` fast path, lane-for-lane against the interpreter. This closes the
+one gap where a moat workload was trapped on the (now frozen, reference-only) interpreter: fault simulation
+runs on the throughput engine.
+
 ## 4h. Measured against Verilator and PyRTL
 
 The JIT claims are only meaningful against the reference tools. We benchmark RRTL vs

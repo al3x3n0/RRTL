@@ -63,6 +63,10 @@ required-features = ["aot"]
 name = "hybrid_sim"
 required-features = ["aot"]
 
+[[example]]
+name = "fault_sim_aot"
+required-features = ["aot"]
+
 [dev-dependencies]
 rrtl-sv-frontend = { path = "../rrtl-sv-frontend" }
 rrtl-riscv-asm = { path = "../rrtl-riscv-asm" }

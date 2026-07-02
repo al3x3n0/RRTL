@@ -392,8 +392,10 @@ mod aot {
     }
 
     /// Emit one block's instructions as C locals and its effects (comb stores or
-    /// register captures). `capture` selects register-capture mode.
-    fn emit_block_c(code: &mut String, block: &PackedBlock, prefix: &str, capture: bool, caps: &mut Vec<usize>) {
+    /// register captures). `capture` selects register-capture mode. `force` adds a
+    /// per-lane stuck-at clamp after every comb store (masks `fm`/`fv` in scope),
+    /// mirroring the interpreter's comb-wire clamp points.
+    fn emit_block_c(code: &mut String, block: &PackedBlock, prefix: &str, capture: bool, caps: &mut Vec<usize>, force: bool) {
         for pkt in &block.packets {
             for instr in &pkt.instrs {
                 use PackedInstrKind::*;
@@ -417,6 +419,9 @@ mod aot {
                 match eff {
                     PackedEffect::StoreSignal { dst, value } if !capture => {
                         writeln!(code, "  s[{dst}] = {};", opref(prefix, *value)).ok();
+                        if force {
+                            writeln!(code, "  s[{dst}] = (s[{dst}] & ~fm[{dst}]) | (fm[{dst}] & fv[{dst}]);").ok();
+                        }
                     }
                     PackedEffect::CaptureReg { dst, value, reset } if capture => {
                         let v = opref(prefix, *value);
@@ -440,22 +445,48 @@ mod aot {
         }
     }
 
+    /// Emit one full tick body (settle, capture, commit, settle) into `c`. With
+    /// `force`, per-lane stuck-at masks `fm`/`fv` clamp every comb store and every
+    /// committed register — the interpreter's exact clamp points.
+    fn emit_tick_body(c: &mut String, machine: &PackedMachineProgram, force: bool) {
+        let mut caps = Vec::new();
+        emit_block_c(c, &machine.streams.comb, "c", false, &mut caps, force);
+        caps.clear();
+        emit_block_c(c, &machine.streams.tick_next, "n", true, &mut caps, force);
+        for dst in &caps {
+            writeln!(c, "   s[{dst}] = next_{dst};").ok();
+        }
+        if force {
+            for dst in &caps {
+                writeln!(c, "   s[{dst}] = (s[{dst}] & ~fm[{dst}]) | (fm[{dst}] & fv[{dst}]);").ok();
+            }
+        }
+        emit_block_c(c, &machine.streams.comb, "d", false, &mut Vec::new(), force);
+    }
+
     /// Generate the bit-parallel C: `tick_bp(st, ng, nc)` with an inner group
-    /// loop clang can vectorize (each group = one u64 word = 64 lanes).
+    /// loop clang can vectorize (each group = one u64 word = 64 lanes), plus a
+    /// `tick_bp_force(st, fm, fv, ng, nc)` variant with per-lane stuck-at clamps
+    /// (fault injection at AOT speed; the unforced path pays nothing for it).
     pub fn generate_c(machine: &PackedMachineProgram, num_signals: usize) -> String {
         let mut c = String::from("typedef unsigned long long u64;\n");
         writeln!(c, "void tick_bp(u64* restrict st, long ng, long nc){{").ok();
         c.push_str(" for(long _c=0;_c<nc;_c++){\n");
         c.push_str("  for(long g=0;g<ng;g++){\n");
         writeln!(c, "   u64* restrict s = st + g*{num_signals};").ok();
-        let mut caps = Vec::new();
-        emit_block_c(&mut c, &machine.streams.comb, "c", false, &mut caps);
-        caps.clear();
-        emit_block_c(&mut c, &machine.streams.tick_next, "n", true, &mut caps);
-        for dst in &caps {
-            writeln!(c, "   s[{dst}] = next_{dst};").ok();
-        }
-        emit_block_c(&mut c, &machine.streams.comb, "d", false, &mut Vec::new());
+        emit_tick_body(&mut c, machine, false);
+        c.push_str("  }\n }\n}\n");
+        writeln!(
+            c,
+            "void tick_bp_force(u64* restrict st, const u64* restrict fm0, const u64* restrict fv0, long ng, long nc){{"
+        )
+        .ok();
+        c.push_str(" for(long _c=0;_c<nc;_c++){\n");
+        c.push_str("  for(long g=0;g<ng;g++){\n");
+        writeln!(c, "   u64* restrict s = st + g*{num_signals};").ok();
+        writeln!(c, "   const u64* restrict fm = fm0 + g*{num_signals};").ok();
+        writeln!(c, "   const u64* restrict fv = fv0 + g*{num_signals};").ok();
+        emit_tick_body(&mut c, machine, true);
         c.push_str("  }\n }\n}\n");
         c
     }
@@ -468,7 +499,14 @@ mod aot {
 pub struct BitParallelAot {
     _lib: libloading::Library,
     tick_fn: extern "C" fn(*mut u64, i64, i64),
+    tick_force_fn: extern "C" fn(*mut u64, *const u64, *const u64, i64, i64),
     state: Vec<u64>,
+    /// Per-lane stuck-at masks (group-major, parallel to `state`): where
+    /// `force_mask` has a bit set, the signal is clamped to `force_val`'s bit
+    /// after every comb store and register commit. Empty until `set_force`.
+    force_mask: Vec<u64>,
+    force_val: Vec<u64>,
+    any_force: bool,
     num_signals: usize,
     groups: usize,
     lanes: usize,
@@ -511,7 +549,24 @@ impl BitParallelAot {
                 lib.get(b"tick_bp").map_err(|e| bp_err(format!("sym tick_bp: {e}")))?;
             *sym
         };
-        Ok(Self { _lib: lib, tick_fn, state: vec![0u64; num_signals * groups], num_signals, groups, lanes: groups * 64 })
+        let tick_force_fn = unsafe {
+            let sym: libloading::Symbol<extern "C" fn(*mut u64, *const u64, *const u64, i64, i64)> =
+                lib.get(b"tick_bp_force").map_err(|e| bp_err(format!("sym tick_bp_force: {e}")))?;
+            *sym
+        };
+        let words = num_signals * groups;
+        Ok(Self {
+            _lib: lib,
+            tick_fn,
+            tick_force_fn,
+            state: vec![0u64; words],
+            force_mask: vec![0u64; words],
+            force_val: vec![0u64; words],
+            any_force: false,
+            num_signals,
+            groups,
+            lanes: groups * 64,
+        })
     }
 
     pub fn lanes(&self) -> usize {
@@ -530,11 +585,40 @@ impl BitParallelAot {
         let (g, sub) = (lane / 64, lane % 64);
         (self.state[g * self.num_signals + idx] >> sub) & 1 == 1
     }
+    /// Inject a per-lane stuck-at fault: clamp `idx` in `lane` to `value` after
+    /// every comb store and register commit (same semantics as the interpreter's
+    /// `set_force`) — fault injection at AOT speed.
+    pub fn set_force(&mut self, lane: usize, idx: usize, value: bool) {
+        let (g, sub) = (lane / 64, lane % 64);
+        let slot = g * self.num_signals + idx;
+        self.force_mask[slot] |= 1u64 << sub;
+        if value {
+            self.force_val[slot] |= 1u64 << sub;
+        } else {
+            self.force_val[slot] &= !(1u64 << sub);
+        }
+        self.any_force = true;
+    }
+    pub fn clear_forces(&mut self) {
+        self.force_mask.fill(0);
+        self.force_val.fill(0);
+        self.any_force = false;
+    }
     pub fn tick(&mut self) {
         self.tick_many(1);
     }
     pub fn tick_many(&mut self, n: usize) {
-        (self.tick_fn)(self.state.as_mut_ptr(), self.groups as i64, n as i64);
+        if self.any_force {
+            (self.tick_force_fn)(
+                self.state.as_mut_ptr(),
+                self.force_mask.as_ptr(),
+                self.force_val.as_ptr(),
+                self.groups as i64,
+                n as i64,
+            );
+        } else {
+            (self.tick_fn)(self.state.as_mut_ptr(), self.groups as i64, n as i64);
+        }
     }
 
     /// Multicore `tick_many`: the group-major state splits into disjoint
@@ -543,14 +627,26 @@ impl BitParallelAot {
     /// reentrant over its state pointer. ~linear core scaling.
     pub fn tick_many_parallel(&mut self, n: usize) {
         use rayon::prelude::*;
-        let f = self.tick_fn; // fn pointers are Send + Sync
         let ns = self.num_signals;
         // ~4 group-chunks per core for load balance; chunk on signal-slot boundary.
         let gpt = (self.groups / (rayon::current_num_threads() * 4)).max(1);
-        self.state.par_chunks_mut(ns * gpt).for_each(|chunk| {
-            let g = (chunk.len() / ns) as i64;
-            f(chunk.as_mut_ptr(), g, n as i64);
-        });
+        if self.any_force {
+            let f = self.tick_force_fn;
+            self.state
+                .par_chunks_mut(ns * gpt)
+                .zip(self.force_mask.par_chunks(ns * gpt))
+                .zip(self.force_val.par_chunks(ns * gpt))
+                .for_each(|((chunk, fm), fv)| {
+                    let g = (chunk.len() / ns) as i64;
+                    f(chunk.as_mut_ptr(), fm.as_ptr(), fv.as_ptr(), g, n as i64);
+                });
+        } else {
+            let f = self.tick_fn; // fn pointers are Send + Sync
+            self.state.par_chunks_mut(ns * gpt).for_each(|chunk| {
+                let g = (chunk.len() / ns) as i64;
+                f(chunk.as_mut_ptr(), g, n as i64);
+            });
+        }
     }
 }
 
@@ -756,6 +852,93 @@ mod tests {
             let oi = idx(&format!("o{c}"));
             for lane in 0..lanes {
                 assert_eq!(interp.get_signal(oi, lane), aotsim.get_signal(lane, oi), "o{c}@{lane}");
+            }
+        }
+    }
+
+    // Stuck-at forces on the AOT engine must match the interpreter lane-for-lane:
+    // register faults, comb-wire faults, and untouched golden lanes, through the
+    // full comb-wire chain (the netlist shape). Also checks clear_forces returns
+    // to the unforced fast path.
+    #[cfg(feature = "aot")]
+    #[test]
+    fn bitparallel_aot_force_matches_interp() {
+        let mut design = Design::new();
+        {
+            let mut m = design.module("Chain");
+            let clk = m.input("clk", uint(1));
+            let a = m.input("a", uint(1));
+            let b = m.input("b", uint(1));
+            let q = m.reg("q", uint(1));
+            let w1 = m.wire("w1", uint(1));
+            let w2 = m.wire("w2", uint(1));
+            m.clock(q, clk);
+            m.assign(w1, a.value() & b.value());
+            m.assign(w2, w1.value() ^ q.value());
+            m.next(q, w2.value());
+            let o = m.output("o", uint(1));
+            m.assign(o, q.value());
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "Chain").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let h = |n: &str| compiled.find_module("Chain").unwrap().signals.iter().find(|s| s.name == n).unwrap().handle;
+        let idx = |n: &str| program.signal_index(h(n)).unwrap();
+        let lanes = 130; // spans >1 group so masks cross the group-major layout
+        let mut interp = BitParallelSimulator::new(&machine, lanes).unwrap();
+        let mut aotsim = super::BitParallelAot::compile_lanes(&machine, lanes).unwrap();
+        for lane in 0..lanes {
+            let (av, bv) = (lane % 2 == 0, lane % 3 != 0);
+            interp.set_signal(idx("clk"), lane, true);
+            interp.set_signal(idx("a"), lane, av);
+            interp.set_signal(idx("b"), lane, bv);
+            aotsim.set_signal(lane, idx("clk"), true);
+            aotsim.set_signal(lane, idx("a"), av);
+            aotsim.set_signal(lane, idx("b"), bv);
+            // Fault plan: lane%4==1 → q stuck-at-1 (register), lane%4==2 → w1
+            // stuck-at-0 (comb wire), lane%4==3 → q stuck-at-0; lane%4==0 golden.
+            match lane % 4 {
+                1 => {
+                    interp.set_force(idx("q"), lane, true);
+                    aotsim.set_force(lane, idx("q"), true);
+                }
+                2 => {
+                    interp.set_force(idx("w1"), lane, false);
+                    aotsim.set_force(lane, idx("w1"), false);
+                }
+                3 => {
+                    interp.set_force(idx("q"), lane, false);
+                    aotsim.set_force(lane, idx("q"), false);
+                }
+                _ => {}
+            }
+        }
+        for cyc in 0..12 {
+            interp.tick();
+            aotsim.tick();
+            for sig in ["o", "q", "w1", "w2"] {
+                let si = idx(sig);
+                for lane in 0..lanes {
+                    assert_eq!(
+                        interp.get_signal(si, lane),
+                        aotsim.get_signal(lane, si),
+                        "{sig}@lane{lane} cyc{cyc}"
+                    );
+                }
+            }
+        }
+        // Forced lanes clamp at the output; a golden lane must still differ from a
+        // stuck-at-1 lane at some point (faults are real, not no-ops).
+        assert!(aotsim.get_signal(1, idx("q")), "q stuck-at-1 must hold");
+        assert!(!aotsim.get_signal(3, idx("q")), "q stuck-at-0 must hold");
+        // clear_forces returns to the unforced fast path and stays bit-exact.
+        interp.clear_forces();
+        aotsim.clear_forces();
+        for cyc in 0..6 {
+            interp.tick();
+            aotsim.tick();
+            for lane in 0..lanes {
+                assert_eq!(interp.get_signal(idx("o"), lane), aotsim.get_signal(lane, idx("o")), "post-clear o@{lane} cyc{cyc}");
             }
         }
     }
