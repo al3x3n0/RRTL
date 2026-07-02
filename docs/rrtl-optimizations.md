@@ -1479,6 +1479,19 @@ lane isolation, and the post-`clear_forces` fast path, lane-for-lane against the
 one gap where a moat workload was trapped on the (now frozen, reference-only) interpreter: fault simulation
 runs on the throughput engine.
 
+**And on the GPU.** The lane-parallel GPU kernels (§4i) get the same mechanism: `emit_kernel_force` emits a
+`tick_force(st, fm, fv, nl, ncyc)` variant in both CUDA and OpenCL — `fm`/`fv` are *lane-major* per-lane mask
+buffers, coalesced identically to the state, and the clamp is the same branch-free
+`v = (v & ~m) | (m & fv)` at the same points, so all three engines (interpreter, bit-parallel AOT, GPU) share
+one fault semantics. Because the mask is per-*bit*, multi-bit signals get per-bit stuck-ats for free on the GPU
+path (the ≤64-bit general kernel, not just the gate netlist). The plain `tick` kernel is emitted byte-identical
+to before. Validated **on the real GPU** (Apple M3, OpenCL): the crc32 campaign — 64 faults + golden = 65 GPU
+threads, one launch per cycle with per-cycle input writes and full-state readback — reports the golden lane
+bit-exact vs the fault-free scalar reference, **per-fault verdicts identical to the interpreter campaign**, and
+100% coverage (`examples/opencl_fault_sim.rs`; a codegen unit test pins both flavors' force kernels and the
+unchanged plain kernels). Fault simulation now runs on **every batch engine**: the interpreter grades it as the
+reference, the bit-parallel AOT at ~96×-Verilator on CPU, and the GPU at thousands of faults per launch.
+
 ## 4h. Measured against Verilator and PyRTL
 
 The JIT claims are only meaningful against the reference tools. We benchmark RRTL vs

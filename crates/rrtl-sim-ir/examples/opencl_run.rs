@@ -49,8 +49,9 @@ fn main() {
     // slot = signal index in the packed program (what the kernel addresses).
     let idx = |name: &str| program.signals.iter().position(|s| s.name.ends_with(name)).unwrap();
     let crc_reg = idx("crc__sv_reg");
-    let c_reg = idx(".c");
     let din = idx("din");
+    // (The blocking temp `c` is a comb wire since the frontend fix — it lives in
+    // comb_defs, not as a register, so the reference only tracks crc.)
 
     let lanes = 1024usize;
     let ncyc = 200i64;
@@ -59,26 +60,20 @@ fn main() {
     // ---- in-process reference via the cone interpreter ----
     let comb_def = linearize::comb_defs(&program);
     let mut crc_next = None;
-    let mut c_next = None;
     for packet in &program.streams.tick_next {
         for op in &packet.ops {
             if let PackedOp::CaptureReg { dst, next, .. } = op {
                 if *dst == crc_reg { crc_next = Some(next); }
-                if *dst == c_reg { c_next = Some(next); }
             }
         }
     }
-    let (crc_next, c_next) = (crc_next.unwrap(), c_next.unwrap());
-    let (mut rcrc, mut rc) = (0xFFFF_FFFFu128, 0u128);
+    let crc_next = crc_next.unwrap();
+    let mut rcrc = 0xFFFF_FFFFu128;
     for _ in 0..ncyc {
         let mut lv: HashMap<usize, u128> = HashMap::new();
         lv.insert(crc_reg, rcrc);
-        lv.insert(c_reg, rc);
         lv.insert(din, din_val as u128);
-        let nc = linearize::eval_expr(c_next, &comb_def, &lv);
-        let ncrc = linearize::eval_expr(crc_next, &comb_def, &lv);
-        rc = nc;
-        rcrc = ncrc;
+        rcrc = linearize::eval_expr(crc_next, &comb_def, &lv);
     }
     let reference = rcrc as u64;
 
@@ -106,7 +101,6 @@ fn main() {
         let mut state = vec![0u64; nsig * lanes];
         for l in 0..lanes {
             state[crc_reg * lanes + l] = 0xFFFF_FFFF;
-            state[c_reg * lanes + l] = 0;
             state[din * lanes + l] = din_val;
         }
         let bytes = state.len() * 8;
