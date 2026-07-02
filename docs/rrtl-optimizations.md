@@ -1991,6 +1991,27 @@ generalization of the ATPG loop: symbolic unrolling **generates** the test seque
 same fault reports undetectable, undetectable, then detected as the horizon grows, so the *test length* is itself
 a result the engine discovers, not a parameter the user must guess.
 
+### 4l.3 Equivalence checking: proving a transform, catching a bug
+
+The same miter that generates a test also *verifies* one design against another: run both over the same
+symbolic inputs and XOR their outputs — the **false** BDD proves equivalence for *all* inputs (exhaustive), and
+a satisfying assignment is a distinguishing counterexample. Because the miter needs both circuits in one BDD
+manager, we place both implementations in one module and miter their output cones (`examples/equivalence_check.rs`).
+
+*Combinational.* Two ways to write majority-of-3 — sum-of-products `ab+ac+bc` and the optimized `ab+c(a⊕b)` — are
+proven **equivalent** (miter false); a buggy `ab+c` is **refuted** with the counterexample `a=0,b=0,c=1`, which
+the concrete engine confirms (`y_sop=0`, `y_bug=1`). This is the everyday equivalence-check use: did a manual
+simplification, a synthesis pass, or a hand-optimization change the function?
+
+*Sequential.* A stronger case: the unlock FSM in **two different state encodings** — the one-hot version (four
+registers `s0..s3`) and a binary one (two registers, state `= 2·b1+b0`) — mitered on their `unlock` outputs over
+a bounded unrolling. They are proven **output-equivalent at depths 4, 8, and 16** (the miter is false for every
+input sequence of that length), i.e. the re-encoding preserves behaviour. The binary next-state equations were
+derived by hand and *validated by the miter itself* — exactly the workflow equivalence checking exists for:
+re-encode or retime a machine, then prove the observable behaviour is unchanged rather than hope regression
+covered it. It also sits cleanly on the regime line (§4l.1): both FSMs are control logic, so the miter BDDs stay
+small; the same miter on the linear crc would blow up, and belongs to the algebraic equivalence of §4i instead.
+
 ## 5. Single-design latency: register-cone partitioning
 
 For the *other* axis (one massive design, billions of cycles), RRTL has a RepCut-style

@@ -626,4 +626,52 @@ mod tests {
         let seq: Vec<bool> = (0..3).map(|c| sol.iter().find(|(v, _)| *v as usize == c).map(|(_, b)| *b).unwrap_or(false)).collect();
         assert_eq!(seq, vec![true, false, true], "sequential test is 1,0,1");
     }
+
+    // Equivalence checking by miter: two majority-of-3 forms are proven equal (miter
+    // false) and a buggy form is refuted (miter satisfiable → counterexample).
+    #[test]
+    fn symbolic_equivalence_check() {
+        let mut design = Design::new();
+        {
+            let mut d = design.module("Maj");
+            let a = d.input("a", uint(1));
+            let b = d.input("b", uint(1));
+            let c = d.input("c", uint(1));
+            let y_sop = d.output("y_sop", uint(1));
+            let y_opt = d.output("y_opt", uint(1));
+            let y_bug = d.output("y_bug", uint(1));
+            d.assign(y_sop, (a.value() & b.value()) | (a.value() & c.value()) | (b.value() & c.value()));
+            d.assign(y_opt, (a.value() & b.value()) | (c.value() & (a.value() ^ b.value())));
+            d.assign(y_bug, (a.value() & b.value()) | c.value());
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "Maj").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let h = |n: &str| compiled.find_module("Maj").unwrap().signals.iter().find(|s| s.name == n).unwrap().handle;
+        let idx = |n: &str| program.signal_index(h(n)).unwrap();
+
+        let mut s = SymbolicSimulator::new(&machine).unwrap();
+        s.set_var(idx("a"), 0);
+        s.set_var(idx("b"), 1);
+        s.set_var(idx("c"), 2);
+        s.settle();
+        let (sop, opt, bug) = (s.get(idx("y_sop")), s.get(idx("y_opt")), s.get(idx("y_bug")));
+        let m_opt = s.mgr.xor(sop, opt);
+        assert!(s.mgr.is_false(m_opt), "optimized majority must be equivalent");
+        let m_bug = s.mgr.xor(sop, bug);
+        assert!(!s.mgr.is_false(m_bug), "buggy majority must differ");
+        // the counterexample must actually distinguish them.
+        let cex = s.mgr.sat_one(m_bug).unwrap();
+        let bit = |v: u32| cex.iter().find(|(x, _)| *x == v).map(|(_, b)| *b).unwrap_or(false);
+        assert_ne!(
+            (av_maj(bit(0), bit(1), bit(2))),
+            (bit(0) && bit(1)) || bit(2),
+            "counterexample distinguishes sop from bug"
+        );
+    }
+}
+
+#[cfg(test)]
+fn av_maj(a: bool, b: bool, c: bool) -> bool {
+    (a && b) || (a && c) || (b && c)
 }
