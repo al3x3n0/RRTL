@@ -16,8 +16,6 @@
 //! bit-sliced extension). [`BitParallelSimulator::new`] errors out on anything
 //! out of scope so the caller can fall back.
 
-use std::collections::HashMap;
-
 use rrtl_ir::{Diagnostic, ErrorReport, ResetPolarity};
 
 use crate::{
@@ -43,6 +41,12 @@ pub struct BitParallelSimulator {
     /// Stuck-at forces `(signal, lane, value)` re-applied after each commit so the
     /// clamped value propagates through the settle — for per-lane fault injection.
     forces: Vec<(usize, usize, bool)>,
+    /// Reusable per-cycle scratch (hoisted out of the hot loop so `settle`/`tick`
+    /// don't malloc/free every cycle). `work` = value workspace; `commit_dst` /
+    /// `commit_val` stage register next-states before the simultaneous commit.
+    work: Vec<u64>,
+    commit_dst: Vec<usize>,
+    commit_val: Vec<u64>,
 }
 
 impl BitParallelSimulator {
@@ -91,6 +95,9 @@ impl BitParallelSimulator {
             state: vec![0u64; num_signals * words],
             num_signals,
             forces: Vec::new(),
+            work: Vec::new(),
+            commit_dst: Vec::new(),
+            commit_val: Vec::new(),
         })
     }
 
@@ -260,9 +267,13 @@ impl BitParallelSimulator {
         // Borrow the schedule via a cheap Arc clone (no per-cycle deep copy); the
         // local `m` keeps it alive independently of the `self.state` mutation.
         let m = self.machine.clone();
+        // Reuse the scratch buffer across cycles (take it out so the closure body can
+        // still touch `self.state`; put it back at the end).
+        let mut work = std::mem::take(&mut self.work);
         for block in [&m.streams.async_reset_comb, &m.streams.comb] {
             let nvals = Self::nvals(block);
-            let mut work = vec![0u64; nvals * self.words];
+            work.clear();
+            work.resize(nvals * self.words, 0);
             // Evaluate each packet then apply ITS stores before the next packet, so
             // a later packet's `Signal(wire)` sees the wire its predecessor stored
             // (multi-level comb-wire chains, e.g. from a gate netlist). Packets are
@@ -302,6 +313,7 @@ impl BitParallelSimulator {
                 }
             }
         }
+        self.work = work;
     }
 
     /// One clock tick: settle, capture register next-states, commit, settle.
@@ -312,30 +324,42 @@ impl BitParallelSimulator {
         let m = self.machine.clone();
         let block = &m.streams.tick_next;
         let nvals = Self::nvals(block);
-        let mut work = vec![0u64; nvals * self.words];
+        let mut work = std::mem::take(&mut self.work);
+        work.clear();
+        work.resize(nvals * self.words, 0);
         self.eval_block(block, &mut work, nvals);
-        let mut next: HashMap<usize, Vec<u64>> = HashMap::new();
+        // Stage every register's post-reset next-state into flat reusable buffers
+        // (parallel `commit_dst` / `commit_val`), computed from the CURRENT state so
+        // the commit is simultaneous — no per-tick HashMap or per-reg Vec.
+        let mut cdst = std::mem::take(&mut self.commit_dst);
+        let mut cval = std::mem::take(&mut self.commit_val);
+        cdst.clear();
+        cval.clear();
         for pkt in &block.packets {
             for eff in &pkt.effects {
                 if let PackedEffect::CaptureReg { dst, value, reset } = eff {
                     let v = value.0 * self.words;
-                    let mut nv = work[v..v + self.words].to_vec();
+                    let base = cval.len();
+                    cval.extend_from_slice(&work[v..v + self.words]);
                     if let Some(r) = reset {
                         let mut asserted = vec![0u64; self.words];
                         self.reset_asserted(r, &mut asserted);
                         let rv = if r.value.first().copied().unwrap_or(0) & 1 == 1 { u64::MAX } else { 0 };
                         for k in 0..self.words {
-                            nv[k] = (asserted[k] & rv) | (!asserted[k] & nv[k]);
+                            cval[base + k] = (asserted[k] & rv) | (!asserted[k] & cval[base + k]);
                         }
                     }
-                    next.insert(*dst, nv);
+                    cdst.push(*dst);
                 }
             }
         }
-        for (dst, nv) in next {
+        for (i, &dst) in cdst.iter().enumerate() {
             let d = dst * self.words;
-            self.state[d..d + self.words].copy_from_slice(&nv);
+            self.state[d..d + self.words].copy_from_slice(&cval[i * self.words..(i + 1) * self.words]);
         }
+        self.work = work;
+        self.commit_dst = cdst;
+        self.commit_val = cval;
         // Re-clamp stuck-at faults over the freshly-committed registers, then let
         // the settle propagate them into the observable outputs.
         self.apply_forces();

@@ -215,6 +215,8 @@ pub struct SymbolicSimulator {
     /// Stuck-at / clamped signals `signal -> BDD`, re-applied after every store
     /// and after each commit so the value propagates (comb-wire or register).
     forces: HashMap<usize, Bdd>,
+    /// Reusable per-cycle value workspace (hoisted out of the hot loop).
+    work: Vec<Bdd>,
 }
 
 impl SymbolicSimulator {
@@ -252,6 +254,7 @@ impl SymbolicSimulator {
             mgr: BddManager::new(),
             state: vec![FALSE; n],
             forces: HashMap::new(),
+            work: Vec::new(),
         })
     }
 
@@ -343,11 +346,14 @@ impl SymbolicSimulator {
     /// Combinational settle (async-reset-comb then comb), storing comb signals and
     /// re-applying any forces so stuck-at wires propagate.
     pub fn settle(&mut self) {
-        // Borrow the schedule via a cheap Arc clone (no per-cycle deep copy).
+        // Borrow the schedule via a cheap Arc clone (no per-cycle deep copy); reuse
+        // the value workspace across cycles.
         let m = self.machine.clone();
+        let mut work = std::mem::take(&mut self.work);
         for block in [&m.streams.async_reset_comb, &m.streams.comb] {
             let nvals = Self::nvals(block);
-            let mut work = vec![FALSE; nvals];
+            work.clear();
+            work.resize(nvals, FALSE);
             for pkt in &block.packets {
                 self.eval_packet(pkt, &mut work);
                 for eff in &pkt.effects {
@@ -370,6 +376,7 @@ impl SymbolicSimulator {
                 }
             }
         }
+        self.work = work;
     }
 
     /// One clock tick: settle, capture register next-states, commit, re-clamp
@@ -379,7 +386,9 @@ impl SymbolicSimulator {
         let m = self.machine.clone();
         let block = &m.streams.tick_next;
         let nvals = Self::nvals(block);
-        let mut work = vec![FALSE; nvals];
+        let mut work = std::mem::take(&mut self.work);
+        work.clear();
+        work.resize(nvals, FALSE);
         for pkt in &block.packets {
             self.eval_packet(pkt, &mut work);
         }
@@ -400,6 +409,7 @@ impl SymbolicSimulator {
         for (dst, nv) in next {
             self.state[dst] = nv;
         }
+        self.work = work; // restore before the final settle reuses it
         for &sig in self.forces.keys().copied().collect::<Vec<_>>().iter() {
             self.clamp(sig);
         }

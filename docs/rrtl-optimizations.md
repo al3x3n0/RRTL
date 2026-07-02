@@ -908,7 +908,14 @@ clone into a refcount bump — the schedule is immutable during a tick, the clon
 borrow checker while `self.state` is mutated. Bit-exact (all 124 tests), and it removes an allocation cost that
 grew with design size (`examples/bitparallel_alloc_probe.rs` quantifies it). The lesson is the measure-first one
 again: a correctness-motivated `.clone()` inherited during the fault-injection work was quietly doing megabytes
-of heap traffic per cycle on the largest designs.
+of heap traffic per cycle on the largest designs. The same sweep hoisted the *rest* of the per-cycle
+allocation out of the hot loop: the value workspace (`vec![0u64; nvals·words]`, allocated up to five times per
+tick across the two settles and the capture) is now a reusable buffer resized in place, and the register commit
+— previously a fresh `HashMap<usize, Vec<u64>>` plus a `to_vec()` per register every tick — is now two flat
+reusable staging vectors (`commit_dst`/`commit_val`) filled and drained without allocating. The commit stays
+*simultaneous* (all next-states are computed from the pre-commit state before any write), so it is bit-exact;
+the borrow checker is satisfied by `mem::take`-ing the buffers out for the duration of the pass and putting them
+back. Net: the bit-parallel interpreter's steady state is now allocation-free per cycle.
 
 ### 4g.5 Lazy width-masking: clean/dirty tracking
 
