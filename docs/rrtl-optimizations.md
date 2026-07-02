@@ -898,6 +898,18 @@ for *single-instance latency* Verilator wins, because using a 128-lane engine fo
 wastes 127/128 of it. (Drivers: `examples/bitparallel_probe.rs` sizing, `bitparallel_bench.rs` the
 5-way throughput + multicore + bit-exactness comparison; `bench/sv/gate/` the Verilator harness.)
 
+*An interpreter engineering note.* The bit-parallel *interpreter* is the engine the fault-sim (§4g.15) and
+symbolic (§4l) paths run on, so its per-cycle cost matters there even though the AOT is the throughput star. It
+had a silent per-cycle allocation: `settle()` runs twice per `tick()`, and each call plus the `tick_next` capture
+*deep-cloned* its packet stream onto the heap — `2·(async+comb) + tick_next` packets and all their instrs, copied
+and freed **every simulated cycle**. On picorv32 that is **~49 700 instrs / ~1.5 MiB per cycle** (≈1.5 GiB of
+alloc churn over a 1000-cycle run); on crc32, ~800 instrs / 26 KiB. Wrapping the machine in an `Arc` turns each
+clone into a refcount bump — the schedule is immutable during a tick, the clone only existed to satisfy the
+borrow checker while `self.state` is mutated. Bit-exact (all 124 tests), and it removes an allocation cost that
+grew with design size (`examples/bitparallel_alloc_probe.rs` quantifies it). The lesson is the measure-first one
+again: a correctness-motivated `.clone()` inherited during the fault-injection work was quietly doing megabytes
+of heap traffic per cycle on the largest designs.
+
 ### 4g.5 Lazy width-masking: clean/dirty tracking
 
 The single largest instruction class in an RTL simulator is the width-mask — the `& ((1<<w)-1)`

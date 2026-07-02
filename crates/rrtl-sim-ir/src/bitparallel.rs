@@ -30,7 +30,10 @@ fn bp_err(msg: impl Into<String>) -> ErrorReport {
 
 /// A bit-parallel batch simulator: 64 lanes per u64 word, gates as bitwise ops.
 pub struct BitParallelSimulator {
-    machine: PackedMachineProgram,
+    /// Shared (Arc) so `settle`/`tick` can borrow the immutable stream schedule
+    /// while mutating `self.state` — a refcount bump instead of a per-cycle deep
+    /// clone of the whole packet vector.
+    machine: std::sync::Arc<PackedMachineProgram>,
     lanes: usize,
     /// Words (u64) per signal = `ceil(lanes/64)`.
     words: usize,
@@ -82,7 +85,7 @@ impl BitParallelSimulator {
         }
         let words = lanes.div_ceil(64).max(1);
         Ok(Self {
-            machine: machine.clone(),
+            machine: std::sync::Arc::new(machine.clone()),
             lanes,
             words,
             state: vec![0u64; num_signals * words],
@@ -254,9 +257,11 @@ impl BitParallelSimulator {
 
     /// Run combinational settle (async-reset-comb then comb), storing comb signals.
     fn settle(&mut self) {
-        let blocks = [self.machine.streams.async_reset_comb.clone(), self.machine.streams.comb.clone()];
-        for block in blocks {
-            let nvals = Self::nvals(&block);
+        // Borrow the schedule via a cheap Arc clone (no per-cycle deep copy); the
+        // local `m` keeps it alive independently of the `self.state` mutation.
+        let m = self.machine.clone();
+        for block in [&m.streams.async_reset_comb, &m.streams.comb] {
+            let nvals = Self::nvals(block);
             let mut work = vec![0u64; nvals * self.words];
             // Evaluate each packet then apply ITS stores before the next packet, so
             // a later packet's `Signal(wire)` sees the wire its predecessor stored
@@ -302,11 +307,13 @@ impl BitParallelSimulator {
     /// One clock tick: settle, capture register next-states, commit, settle.
     pub fn tick(&mut self) {
         self.settle();
-        // Capture tick_next register next-states into a buffer.
-        let block = self.machine.streams.tick_next.clone();
-        let nvals = Self::nvals(&block);
+        // Capture tick_next register next-states into a buffer (borrow via Arc, no
+        // per-cycle deep clone of the block).
+        let m = self.machine.clone();
+        let block = &m.streams.tick_next;
+        let nvals = Self::nvals(block);
         let mut work = vec![0u64; nvals * self.words];
-        self.eval_block(&block, &mut work, nvals);
+        self.eval_block(block, &mut work, nvals);
         let mut next: HashMap<usize, Vec<u64>> = HashMap::new();
         for pkt in &block.packets {
             for eff in &pkt.effects {

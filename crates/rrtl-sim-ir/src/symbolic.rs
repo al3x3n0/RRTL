@@ -206,7 +206,9 @@ impl BddManager {
 /// A symbolic gate-level simulator: one BDD per signal, evaluated on the same
 /// packed stream schedule as [`crate::bitparallel::BitParallelSimulator`].
 pub struct SymbolicSimulator {
-    machine: PackedMachineProgram,
+    /// Shared (Arc) so the settle/tick can borrow the immutable schedule while
+    /// mutating the BDD manager — a refcount bump, not a per-cycle deep clone.
+    machine: std::sync::Arc<PackedMachineProgram>,
     pub mgr: BddManager,
     /// BDD per signal, indexed by signal position (== `signal_index`).
     state: Vec<Bdd>,
@@ -246,7 +248,7 @@ impl SymbolicSimulator {
         }
         let n = machine.source.signals.len();
         Ok(Self {
-            machine: machine.clone(),
+            machine: std::sync::Arc::new(machine.clone()),
             mgr: BddManager::new(),
             state: vec![FALSE; n],
             forces: HashMap::new(),
@@ -341,9 +343,10 @@ impl SymbolicSimulator {
     /// Combinational settle (async-reset-comb then comb), storing comb signals and
     /// re-applying any forces so stuck-at wires propagate.
     pub fn settle(&mut self) {
-        let blocks = [self.machine.streams.async_reset_comb.clone(), self.machine.streams.comb.clone()];
-        for block in blocks {
-            let nvals = Self::nvals(&block);
+        // Borrow the schedule via a cheap Arc clone (no per-cycle deep copy).
+        let m = self.machine.clone();
+        for block in [&m.streams.async_reset_comb, &m.streams.comb] {
+            let nvals = Self::nvals(block);
             let mut work = vec![FALSE; nvals];
             for pkt in &block.packets {
                 self.eval_packet(pkt, &mut work);
@@ -373,8 +376,9 @@ impl SymbolicSimulator {
     /// forces, settle.
     pub fn tick(&mut self) {
         self.settle();
-        let block = self.machine.streams.tick_next.clone();
-        let nvals = Self::nvals(&block);
+        let m = self.machine.clone();
+        let block = &m.streams.tick_next;
+        let nvals = Self::nvals(block);
         let mut work = vec![FALSE; nvals];
         for pkt in &block.packets {
             self.eval_packet(pkt, &mut work);
