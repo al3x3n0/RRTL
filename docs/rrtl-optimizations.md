@@ -1944,6 +1944,27 @@ constraining that input). The method is exponential in the worst case — BDDs a
 (a few cycles, a partition, a linear block), the complement to the concrete engines' unbounded-but-per-point
 reach; the two compose (symbolically find the input that excites a corner, concretely run the fleet from there).
 
+### 4l.1 Bounded model checking, and knowing which regime you're in
+
+Because `tick` composes BDDs, N ticks with a *fresh input variable each cycle* unroll the design symbolically:
+after N cycles every register is a boolean function of all N input vectors. A reachability query — "can the
+design reach a target state within N cycles?" — is then a single SAT over the unrolling. A satisfying
+assignment *is* the input sequence that reaches it; UNSAT is a proof it is unreachable in ≤ N cycles (bounded
+safety). On a small sequence-detector FSM (`examples/symbolic_bmc.rs`), the engine proves the unlock state
+unreachable in ≤ 2 cycles and, at depth 3, **recovers the unlocking input sequence `btn = 1,0,1`** by SAT —
+then confirms it on the concrete engine (unlock asserts). Both BMC answers, from the same unrolling.
+
+The same example is deliberately also a **negative result that maps the tool's regime**. Running the identical
+reachability machinery on the *linear* crc32 — "what message drives the CRC to `0x12345678`?" — proves the
+target unreachable in ≤ 3 cycles (too few input bits) cheaply, but at depth 4, where it becomes reachable, the
+solution set is a large affine subspace and the BDD **blows up** (past ~1.4 GB at depth 4; depth 8 exhausts
+memory). Solving a dense GF(2) system is the textbook BDD failure mode — and it is exactly the regime the
+matrix / temporal-leap engines (§4i, §4i.6) handle in *closed form* via Gaussian elimination and repeated
+squaring. So the two directions of this paper meet at a clean dividing line: **control-dominated, few-reachable-
+state logic → BDD symbolic execution** (test generation, redundancy proofs, bounded reachability); **linear
+logic → the matrix engines**. Using a BDD to invert a CRC, or a matrix to model a decoder's control FSM, is in
+each case the wrong representation — and the engine that blows up tells you which side of the line you're on.
+
 ## 5. Single-design latency: register-cone partitioning
 
 For the *other* axis (one massive design, billions of cycles), RRTL has a RepCut-style

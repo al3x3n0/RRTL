@@ -507,4 +507,57 @@ mod tests {
         assert!(detect(idx("nb"), false), "nb stuck-at-0 is testable");
         assert!(detect(idx("w"), false), "w stuck-at-0 is testable");
     }
+
+    // Bounded model checking by symbolic unrolling: a sequence-detector FSM's unlock
+    // is unreachable in ≤2 cycles and reachable in 3 via the input sequence 1,0,1.
+    #[test]
+    fn symbolic_bmc_reachability() {
+        let mut design = Design::new();
+        {
+            let mut d = design.module("Lock");
+            let clk = d.input("clk", uint(1));
+            let btn = d.input("btn", uint(1));
+            let s0 = d.reg("s0", uint(1));
+            let s1 = d.reg("s1", uint(1));
+            let s2 = d.reg("s2", uint(1));
+            let s3 = d.reg("s3", uint(1));
+            for r in [s0, s1, s2, s3] {
+                d.clock(r, clk);
+            }
+            d.next(s0, (s0.value() & !btn.value()) | (s2.value() & !btn.value()));
+            d.next(s1, (s0.value() & btn.value()) | (s1.value() & btn.value()));
+            d.next(s2, s1.value() & !btn.value());
+            d.next(s3, (s2.value() & btn.value()) | s3.value());
+            let unlock = d.output("unlock", uint(1));
+            d.assign(unlock, s3.value());
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "Lock").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let h = |n: &str| compiled.find_module("Lock").unwrap().signals.iter().find(|s| s.name == n).unwrap().handle;
+        let idx = |n: &str| program.signal_index(h(n)).unwrap();
+
+        let reach = |depth: usize| -> (u32, SymbolicSimulator) {
+            let mut s = SymbolicSimulator::new(&machine).unwrap();
+            s.set_const(idx("clk"), true);
+            s.set_const(idx("s0"), true);
+            for r in ["s1", "s2", "s3"] {
+                s.set_const(idx(r), false);
+            }
+            let mut reached = FALSE;
+            for cyc in 0..depth {
+                s.set_var(idx("btn"), cyc as u32);
+                s.tick();
+                let u = s.get(idx("unlock"));
+                reached = s.mgr.or(reached, u);
+            }
+            (reached, s)
+        };
+        let (r2, s2) = reach(2);
+        assert!(s2.mgr.is_false(r2), "unlock must be unreachable in ≤2 cycles");
+        let (r3, s3) = reach(3);
+        let sol = s3.mgr.sat_one(r3).expect("unlock reachable in 3");
+        let seq: Vec<bool> = (0..3).map(|c| sol.iter().find(|(v, _)| *v as usize == c).map(|(_, b)| *b).unwrap_or(false)).collect();
+        assert_eq!(seq, vec![true, false, true], "the unlock code is 1,0,1");
+    }
 }
