@@ -2223,6 +2223,18 @@ and aliasing — distinct streams hashing equal — is ~2⁻⁶⁴, negligible f
 primitive that lets the batch engines run many cycles per launch and read back only a tiny signature buffer,
 rather than the state every cycle: the difference between a detection *check* and a detection *stream*.
 
+And that payoff is realized where it matters most — on the **GPU**, whose earlier fault campaign
+(`opencl_fault_sim.rs`) launched once *per cycle* precisely because detection needed per-cycle observation.
+`emit_kernel_force_misr` emits a `tick_force_misr(st, fm, fv, sig, nl, ncyc)` kernel (OpenCL and CUDA) that
+injects the per-lane faults *and* folds the observed signals into `sig[lane]` each cycle — trivially, since on
+the GPU one thread owns one lane, so the signature is a plain scalar LFSR per thread (no bit-slicing). The whole
+N-cycle campaign now runs in **one launch**, and the host reads back only the signature buffer. On the crc32
+campaign (`examples/opencl_misr_fault.rs`, real Apple M3, 65 lanes × 200 cycles) the GPU's golden-lane signature
+is **bit-identical to the interpreter's MISR** (`0xffffbbf1…`) — cross-engine agreement down to the LFSR bit —
+the fault verdicts are **identical to the interpreter's per-cycle detection** (64/64), and the readback drops
+from ~416,000 state-reads (32 outputs × 200 cycles × 65 lanes) to **520 bytes** (one word per lane), an ~800×
+reduction. The instrument built to remove per-cycle readback removes it on the engine that most needed it.
+
 ## 5. Single-design latency: register-cone partitioning
 
 For the *other* axis (one massive design, billions of cycles), RRTL has a RepCut-style
@@ -2391,10 +2403,13 @@ activity/power on crc32, the aggregate `popcount` accumulator bit-exact vs an in
 a fanout-weighted energy and hottest-net ranking) , `examples/assertion_probe.rs` (SVA-lite `onehot` assertion
 on a one-hot FSM composed with a stuck-at fault — fires on exactly the faulted lanes at the right cycle,
 bit-exact vs a recount), `examples/coverage_probe.rs` (toggle coverage vs stimulus breadth on crc32 and
-picorv32 — the batch union closes coverage, bit-exact vs a recount), and `examples/misr_probe.rs` (a per-lane
+picorv32 — the batch union closes coverage, bit-exact vs a recount), `examples/misr_probe.rs` (a per-lane
 MISR signature reproducing per-cycle fault detection with one readback — verdicts identical to per-cycle, 48×
-compression). Unit-tested by `bitparallel_toggle_count_matches_recount`, `bitparallel_assertions_catch_a_fault`,
-`bitparallel_toggle_coverage_matches_recount`, and `bitparallel_misr_signature_detects_divergence`.
+compression), and `examples/opencl_misr_fault.rs` (the no-readback GPU fault campaign — one launch,
+`tick_force_misr`, GPU signature bit-identical to the interpreter's, verdicts identical, ~800× readback
+reduction). Unit-tested by `bitparallel_toggle_count_matches_recount`, `bitparallel_assertions_catch_a_fault`,
+`bitparallel_toggle_coverage_matches_recount`, `bitparallel_misr_signature_detects_divergence`, and (codegen)
+`misr_kernel_emits_signature_fold`.
 
 The bit-parallel gate-level engines (§4g.4b) are sized by `examples/bitparallel_probe.rs` (per-op 1-bit /
 bitwise fraction of a netlist) and compared five ways — interpreter, scalar and vector JIT, AOT, multicore —
