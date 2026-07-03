@@ -31,12 +31,24 @@ folds into P independent segments — an *algorithmic* speedup, not a constant f
 scale matters most — a **bit-parallel** engine packs 64 lanes per machine word and
 evaluates each gate as one bitwise op; compiled by clang -O3 (auto-vectorized to
 128 lanes/op) and run multicore, it sustains **~186× a single Verilator instance** in
-batch, bit-exact. We further describe a register-cone partitioner for single-design
-multi-core latency, and two instructive negative results: heterogeneous CPU‖GPU
-lane-splitting is counterproductive on unified-memory systems, and an automatic
-fused-superoperator (a Souper-style RTL superoptimizer) is value-traffic-neutral on
-the interpreter — fusion is best delegated to the compiled backends, which
-register-allocate single-use intermediates for free.
+batch, bit-exact. On this batch substrate we build **fault simulation** — the
+canonical industrial batch workload — as one portable stuck-at clamp that runs
+*bit-for-bit identically* across the interpreter, the CPU AOT, and the GPU
+(3,194 stuck-at faults of a synthesized picorv32 graded in a single sweep on the
+AOT); scaling the AOT to that netlist surfaces a **clang compile wall** (a 50k-instruction
+function is superlinear to register-allocate) that we defeat by **partitioned
+multi-translation-unit emission** — parallel and content-addressed-incremental, the
+AOT-emission analog of partitioned JIT compilation. Orthogonally, running the same
+gate schedule over **BDDs instead of bits** turns the simulator into a lightweight
+**formal engine** — symbolic execution, ATPG with provable redundancy, bounded model
+checking, and equivalence checking — whose reach is bounded by a clean regime line
+(control logic vs. the linear cones that belong to the matrix engines above). We
+further describe a register-cone partitioner for single-design multi-core latency,
+and two instructive negative results: heterogeneous CPU‖GPU lane-splitting is
+counterproductive on unified-memory systems, and an automatic fused-superoperator
+(a Souper-style RTL superoptimizer) is value-traffic-neutral on the interpreter —
+fusion is best delegated to the compiled backends, which register-allocate
+single-use intermediates for free.
 
 ---
 
@@ -1513,39 +1525,29 @@ it connects directly to the observability-slicing story (§4j): what you observe
 None of these are ATPG-grade test sets — they are three-line toy stimuli — but they grade *all* 3,194 faults in
 a single batch sweep, which is the point: the moat turns "3,194 fault simulations" into one.
 
-**At AOT speed.** The campaigns above ran on the bit-parallel *interpreter* (where `set_force` was first built).
-The same mechanism now exists on the **bit-parallel AOT** — the ~96×-Verilator engine (§4g.4b) — as a second
-emitted entry point `tick_bp_force(st, fm, fv, ng, nc)`: per-lane force masks, applied branch-free as
-`v = (v & ~m) | (m & val)` after every comb store and register commit (the interpreter's exact clamp points, so
-faults excite and propagate identically). The unforced `tick_bp` is byte-identical to before — the pure batch
-path pays **nothing** — and dispatch selects the force variant only when faults are armed; `clear_forces`
-returns to the fast path. Multicore `tick_many_parallel` chunks the mask arrays alongside the group-major state.
-Validated three ways on the crc32 campaign (`examples/fault_sim_aot.rs`): golden lane bit-exact vs the
-fault-free scalar reference, **per-fault detection verdicts identical to the interpreter campaign**, and 100%
-coverage (the §4g.15 ground truth); a unit test additionally covers register faults, comb-wire faults, golden-
-lane isolation, and the post-`clear_forces` fast path, lane-for-lane against the interpreter. This closes the
-one gap where a moat workload was trapped on the (now frozen, reference-only) interpreter: fault simulation
-runs on the throughput engine.
+**One fault semantics, every engine.** `set_force` was first built on the interpreter, but a stuck-at clamp is a
+tiny, portable primitive — `v = (v & ~mask) | (mask & val)`, applied after every comb store and register commit
+— so it drops into each compiled backend unchanged. On the **bit-parallel AOT** (§4g.4b) it is a second emitted
+entry point `tick_bp_force`; the plain `tick_bp` is emitted byte-identical, so the pure batch path pays nothing,
+dispatch selects the force variant only when faults are armed, `clear_forces` returns to the fast path, and the
+multicore path chunks the mask arrays alongside the group-major state. On the **GPU** (§4i) `emit_kernel_force`
+emits a `tick_force` variant in both CUDA and OpenCL with lane-major mask buffers coalesced alongside the state;
+because the mask is per-*bit*, multi-bit signals get per-bit stuck-ats for free on the general ≤64-bit kernel
+(not just the gate netlist). The crucial point is that the clamp is applied at the *identical* points on every
+engine, so the backends can be checked **differentially against the interpreter campaign** — not merely "it
+runs", but every per-fault verdict bit-for-bit identical:
 
-And at full scale (`examples/fault_sim_picorv32_aot.rs`, enabled by the partitioned emission of §4g.4c): the
-whole **picorv32 campaign — 3,194 faults + golden = 3,195 lanes — on the AOT at `-O3`**, compiled in 212 s and
-run for 400 cycles in ~31 s *including* the side-by-side interpreter it is checked against. Golden lane
-bit-exact vs the fault-free scalar reference; **all 3,194 per-fault verdicts identical to the interpreter
-campaign**; coverage 20.3% (648) — exactly the compute-and-store stimulus characterization above. The scale
-number the batch thesis promised: thousands of faults graded per sweep, on the fast engine, bit-exact.
+| engine | campaign (driver) | result vs interpreter |
+|---|---|---|
+| interpreter (reference oracle) | crc32 64 faults; picorv32 3,194 faults (`fault_sim.rs`, `fault_sim_picorv32.rs`) | golden bit-exact vs scalar; coverage as characterized above |
+| bit-parallel AOT, CPU | crc32; **picorv32 3,194 faults at `-O3`** (`fault_sim_aot.rs`, `fault_sim_picorv32_aot.rs`; compile 212 s via §4g.4c, run 400 cyc ~31 s) | **all 3,194 verdicts identical**, golden bit-exact |
+| GPU (real Apple M3, OpenCL) | crc32 64 faults = 65 threads (`opencl_fault_sim.rs`) | verdicts **identical**, golden bit-exact |
 
-**And on the GPU.** The lane-parallel GPU kernels (§4i) get the same mechanism: `emit_kernel_force` emits a
-`tick_force(st, fm, fv, nl, ncyc)` variant in both CUDA and OpenCL — `fm`/`fv` are *lane-major* per-lane mask
-buffers, coalesced identically to the state, and the clamp is the same branch-free
-`v = (v & ~m) | (m & fv)` at the same points, so all three engines (interpreter, bit-parallel AOT, GPU) share
-one fault semantics. Because the mask is per-*bit*, multi-bit signals get per-bit stuck-ats for free on the GPU
-path (the ≤64-bit general kernel, not just the gate netlist). The plain `tick` kernel is emitted byte-identical
-to before. Validated **on the real GPU** (Apple M3, OpenCL): the crc32 campaign — 64 faults + golden = 65 GPU
-threads, one launch per cycle with per-cycle input writes and full-state readback — reports the golden lane
-bit-exact vs the fault-free scalar reference, **per-fault verdicts identical to the interpreter campaign**, and
-100% coverage (`examples/opencl_fault_sim.rs`; a codegen unit test pins both flavors' force kernels and the
-unchanged plain kernels). Fault simulation now runs on **every batch engine**: the interpreter grades it as the
-reference, the bit-parallel AOT at ~96×-Verilator on CPU, and the GPU at thousands of faults per launch.
+So fault simulation runs on **every batch engine from one clamp definition**: the interpreter grades it as the
+reference, the bit-parallel AOT at ~96×-Verilator on CPU (the picorv32 3,194-fault campaign at full `-O3`, the
+scale number the batch thesis promised), and the GPU at thousands of faults per launch — and the cross-engine
+differential check is exactly what certifies the fast engines against the (now frozen, reference-only)
+interpreter.
 
 ## 4h. Measured against Verilator and PyRTL
 
@@ -2298,6 +2300,29 @@ decode-tabulation tables. Unit coverage is under `policy::tests`.
 Sparse memory (§4k) is `examples/sparse_mem.rs` (`--features jit`, arg = `picorv32.v`): a demand-paged
 host memory runs picorv32 with code at 0 and stack near 1 GB, reporting pages allocated vs the dense span,
 bit-exact result.
+
+The bit-parallel gate-level engines (§4g.4b) are sized by `examples/bitparallel_probe.rs` (per-op 1-bit /
+bitwise fraction of a netlist) and compared five ways — interpreter, scalar and vector JIT, AOT, multicore —
+against Verilator by `bitparallel_bench.rs`. The AOT compile-wall and its fix (§4g.4c) are quantified by
+`bitparallel_alloc_probe.rs` (the eliminated per-cycle clone volume and cross-packet-ref count that licenses
+packet-atomic chunking) and `aot_incremental_probe.rs` (`--features aot`): cold parallel vs warm-cache-hit vs
+one-chunk-changed compile wall, purging the content-addressed object cache for an honest cold measurement.
+
+Fault simulation (§4g.15) is a family sharing one clamp semantics, each checked bit-for-bit against the
+interpreter campaign: `fault_sim.rs` and `fault_sim_picorv32.rs` (interpreter, crc32 100% and picorv32 3,194
+faults with the three stimulus streams); `fault_sim_aot.rs` and `fault_sim_picorv32_aot.rs` (`--features aot`,
+the CPU AOT, verdicts identical to the interpreter, picorv32 at `-O3`); and `opencl_fault_sim.rs` (the OpenCL
+kernel on the M3, verdicts identical). The `set_force` clamp is unit-tested on the interpreter
+(`bitparallel_stuck_at_force_clamps_and_isolates_lanes`), the AOT (`bitparallel_aot_force_matches_interp`), and
+the GPU codegen (both flavors' force kernels + the unchanged plain kernels).
+
+The symbolic / formal engine (§4l) is `crates/rrtl-sim-ir/src/symbolic.rs` (in-repo hash-consed BDD manager,
+seven unit tests) with five drivers: `symbolic_exec.rs` (crc32 netlist ≡ concrete over all 256 inputs, plus ATPG
+test-gen + provable redundancy, the generated test confirmed on the bit-parallel engine); `symbolic_bmc.rs`
+(reachability by unrolling — recover an FSM unlock sequence by SAT, and the linear-crc BDD blowup that marks the
+regime line); `sequential_atpg.rs` (multi-cycle test *sequences* for a fault invisible in one cycle);
+`equivalence_check.rs` (combinational + sequential miters — prove an optimization, catch a bug, verify a
+re-encoding); and `bdd_ordering.rs` (the n-bit-comparator variable-ordering blowup, 3n vs 3·2ⁿ).
 
 Methodology: warm-up ticks, then best-of-3 timed runs, with cooldown between
 configurations to avoid thermal/measurement noise (a lesson learned the hard way — an
