@@ -2176,10 +2176,23 @@ exploration wants ("which parameter point burns least?") — needs per-lane accu
 1-bit-per-lane layout and cost a bit-extract (cheap on the SIMD/GPU engines, where lanes are already separate).
 And the fanout-as-capacitance weighting is a deliberately crude proxy; a real flow substitutes extracted or
 library capacitances, which the engine's raw toggle counts feed unchanged. The same reduction-not-trace
-discipline extends to the rest of the table — assertions and coverage are the fault-sim sticky-flag pattern, and
-a *golden-lane deep trace* (full waveform for lane 0 only, while lanes 1..P run uninstrumented) buys a
-debuggable trace without paying the batch tax — all composing onto the compiled AOT/GPU engines behind a
-compile-time flag, exactly as the fault-injection clamp did (§4g.15).
+discipline extends to the rest of the table, and a *golden-lane deep trace* (full waveform for lane 0 only,
+while lanes 1..P run uninstrumented) buys a debuggable trace without paying the batch tax — all composing onto
+the compiled AOT/GPU engines behind a compile-time flag, exactly as the fault-injection clamp did (§4g.15).
+
+**Assertions (SVA-lite)**, the second instance and the "task-specific" axis, are literally the fault-sim
+detection pattern generalized. An assertion is a boolean property over signals (`AssertExpr`: `Sig`/`Not`/`And`/
+`Or`, with `implies` and `onehot` sugar) that must hold every cycle in every lane; after each settle it is
+evaluated as one bitwise pass over the lane-packed words, and the per-lane *violation* — `¬property`, masked to
+valid lanes — is `OR`-ed into a sticky per-lane `fired` flag, with the first offending cycle recorded (a cheap
+bit-scan taken only when a *new* violation appears). No per-cycle readback, no per-lane branching on the common
+holds-path. Because it is the same sticky-flag reduction as fault detection, assertions **compose with fault
+injection for free**: on a one-hot sequence-detector FSM (`examples/assertion_probe.rs`, 200 lanes) we assert
+`onehot(s0..s3)` and inject a stuck-at-0 on `s2` in the odd lanes; the assertion fires on **exactly the 100
+faulted lanes, none of the golden lanes, all at the same cycle** (the tick the FSM would enter state 2), while a
+tautological control assertion never fires — and the sticky flags are **bit-exact against an independent
+per-lane, per-cycle recount** (unit-tested). Two instruments, both sticky-flag reductions over the lane×time
+volume, running together at the cost of a couple of bitwise ops per cycle: the batch stays a batch.
 
 ## 5. Single-design latency: register-cone partitioning
 
@@ -2343,6 +2356,13 @@ decode-tabulation tables. Unit coverage is under `policy::tests`.
 Sparse memory (§4k) is `examples/sparse_mem.rs` (`--features jit`, arg = `picorv32.v`): a demand-paged
 host memory runs picorv32 with code at 0 and stack near 1 GB, reporting pages allocated vs the dense span,
 bit-exact result.
+
+Instrumentation (§4m) is on the bit-parallel engine: `examples/power_probe.rs` (toggle-based
+activity/power on crc32, the aggregate `popcount` accumulator bit-exact vs an independent per-lane recount, with
+a fanout-weighted energy and hottest-net ranking) and `examples/assertion_probe.rs` (SVA-lite `onehot` assertion
+on a one-hot FSM composed with a stuck-at fault — fires on exactly the faulted lanes at the right cycle,
+bit-exact vs a recount). Unit-tested by `bitparallel_toggle_count_matches_recount` and
+`bitparallel_assertions_catch_a_fault`.
 
 The bit-parallel gate-level engines (§4g.4b) are sized by `examples/bitparallel_probe.rs` (per-op 1-bit /
 bitwise fraction of a netlist) and compared five ways — interpreter, scalar and vector JIT, AOT, multicore —

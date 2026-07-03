@@ -26,6 +26,68 @@ fn bp_err(msg: impl Into<String>) -> ErrorReport {
     ErrorReport::new(vec![Diagnostic::new("E_BITPARALLEL", msg)])
 }
 
+/// A boolean property over signals for an SVA-lite immediate assertion: the
+/// property must hold (be TRUE) every cycle in every lane. Evaluated as pure
+/// bitwise ops over the lane-packed signal words — moat-native, one pass per
+/// assertion per tick, no per-cycle readback.
+#[derive(Clone, Debug)]
+pub enum AssertExpr {
+    /// Signal (by state index) is high.
+    Sig(usize),
+    Const(bool),
+    Not(Box<AssertExpr>),
+    And(Box<AssertExpr>, Box<AssertExpr>),
+    Or(Box<AssertExpr>, Box<AssertExpr>),
+}
+
+impl AssertExpr {
+    pub fn sig(i: usize) -> Self {
+        Self::Sig(i)
+    }
+    pub fn not(e: Self) -> Self {
+        Self::Not(Box::new(e))
+    }
+    pub fn and(a: Self, b: Self) -> Self {
+        Self::And(Box::new(a), Box::new(b))
+    }
+    pub fn or(a: Self, b: Self) -> Self {
+        Self::Or(Box::new(a), Box::new(b))
+    }
+    /// `a → b` (¬a ∨ b) — the workhorse of temporal-free SVA.
+    pub fn implies(a: Self, b: Self) -> Self {
+        Self::or(Self::not(a), b)
+    }
+    /// Exactly one of `sigs` is high (one-hot). Empty/❨len 1❩ handled sanely.
+    pub fn onehot(sigs: &[usize]) -> Self {
+        if sigs.is_empty() {
+            return Self::Const(false);
+        }
+        let at_least = sigs[1..].iter().fold(Self::Sig(sigs[0]), |acc, &s| Self::or(acc, Self::Sig(s)));
+        let mut pairs: Option<Self> = None;
+        for i in 0..sigs.len() {
+            for j in (i + 1)..sigs.len() {
+                let p = Self::and(Self::Sig(sigs[i]), Self::Sig(sigs[j]));
+                pairs = Some(match pairs {
+                    Some(acc) => Self::or(acc, p),
+                    None => p,
+                });
+            }
+        }
+        let at_most = pairs.map(Self::not).unwrap_or(Self::Const(true));
+        Self::and(at_least, at_most)
+    }
+}
+
+/// One registered assertion's sticky per-lane state.
+struct AssertState {
+    name: String,
+    prop: AssertExpr,
+    /// Per-lane "ever violated" bit (lane-packed words) — `OR` over cycles.
+    fired: Vec<u64>,
+    /// First violating cycle per lane (`u64::MAX` = never).
+    first: Vec<u64>,
+}
+
 /// A bit-parallel batch simulator: 64 lanes per u64 word, gates as bitwise ops.
 pub struct BitParallelSimulator {
     /// Shared (Arc) so `settle`/`tick` can borrow the immutable stream schedule
@@ -55,6 +117,10 @@ pub struct BitParallelSimulator {
     tog_on: bool,
     tog_prev: Vec<u64>,
     tog_acc: Vec<u64>,
+    /// SVA-lite immediate assertions (sticky per-lane), and the tick counter that
+    /// timestamps their first violation.
+    asserts: Vec<AssertState>,
+    tick_count: u64,
 }
 
 impl BitParallelSimulator {
@@ -109,6 +175,8 @@ impl BitParallelSimulator {
             tog_on: false,
             tog_prev: Vec::new(),
             tog_acc: Vec::new(),
+            asserts: Vec::new(),
+            tick_count: 0,
         })
     }
 
@@ -378,6 +446,10 @@ impl BitParallelSimulator {
         if self.tog_on {
             self.accumulate_toggles();
         }
+        if !self.asserts.is_empty() {
+            self.check_assertions();
+        }
+        self.tick_count += 1;
     }
 
     pub fn tick_many(&mut self, steps: usize) {
@@ -427,6 +499,117 @@ impl BitParallelSimulator {
             }
             self.tog_acc[sig] += t;
         }
+    }
+
+    /// Register an SVA-lite immediate assertion: `prop` must be TRUE every cycle
+    /// in every lane. Checked after each tick's final settle; a violation sets a
+    /// sticky per-lane flag and records the first violating cycle. Returns the
+    /// assertion id. Moat-native: one bitwise pass over the property per tick, no
+    /// per-cycle readback and no per-lane branching on the common (holds) path.
+    pub fn add_assertion(&mut self, name: impl Into<String>, prop: AssertExpr) -> usize {
+        let id = self.asserts.len();
+        self.asserts.push(AssertState {
+            name: name.into(),
+            prop,
+            fired: vec![0u64; self.words],
+            first: vec![u64::MAX; self.lanes],
+        });
+        id
+    }
+    pub fn num_assertions(&self) -> usize {
+        self.asserts.len()
+    }
+    pub fn assertion_name(&self, id: usize) -> &str {
+        &self.asserts[id].name
+    }
+    /// Did assertion `id` ever fail in `lane`?
+    pub fn assertion_fired(&self, id: usize, lane: usize) -> bool {
+        let (w, b) = (lane / 64, lane % 64);
+        (self.asserts[id].fired[w] >> b) & 1 == 1
+    }
+    /// The first cycle assertion `id` failed in `lane`, or `None` if it held.
+    pub fn assertion_first_cycle(&self, id: usize, lane: usize) -> Option<u64> {
+        let c = self.asserts[id].first[lane];
+        (c != u64::MAX).then_some(c)
+    }
+    /// How many lanes ever violated assertion `id`.
+    pub fn assertion_fail_lanes(&self, id: usize) -> usize {
+        self.asserts[id].fired.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// Valid-lane mask for lane-word `w` (padding lanes in the last partial word
+    /// hold undefined state — mask them out so they can't raise false violations).
+    fn lane_valid(&self, w: usize) -> u64 {
+        let full = self.lanes / 64;
+        if w < full {
+            u64::MAX
+        } else {
+            let r = self.lanes % 64;
+            if r == 0 {
+                0
+            } else {
+                (1u64 << r) - 1
+            }
+        }
+    }
+
+    /// Evaluate an assertion property into `out` (per-lane bit = property holds).
+    fn eval_assert(&self, e: &AssertExpr, out: &mut [u64]) {
+        let w = self.words;
+        match e {
+            AssertExpr::Sig(s) => out.copy_from_slice(&self.state[s * w..s * w + w]),
+            AssertExpr::Const(v) => out.fill(if *v { u64::MAX } else { 0 }),
+            AssertExpr::Not(a) => {
+                self.eval_assert(a, out);
+                for x in out.iter_mut() {
+                    *x = !*x;
+                }
+            }
+            AssertExpr::And(a, b) => {
+                self.eval_assert(a, out);
+                let mut t = vec![0u64; w];
+                self.eval_assert(b, &mut t);
+                for k in 0..w {
+                    out[k] &= t[k];
+                }
+            }
+            AssertExpr::Or(a, b) => {
+                self.eval_assert(a, out);
+                let mut t = vec![0u64; w];
+                self.eval_assert(b, &mut t);
+                for k in 0..w {
+                    out[k] |= t[k];
+                }
+            }
+        }
+    }
+
+    fn check_assertions(&mut self) {
+        let words = self.words;
+        let cyc = self.tick_count;
+        // Take the assertions out so the evaluator can borrow `self.state`.
+        let mut asserts = std::mem::take(&mut self.asserts);
+        let mut prop = vec![0u64; words];
+        for a in &mut asserts {
+            self.eval_assert(&a.prop, &mut prop);
+            for k in 0..words {
+                let viol = (!prop[k]) & self.lane_valid(k);
+                let new = viol & !a.fired[k];
+                a.fired[k] |= viol;
+                if new != 0 {
+                    let mut bits = new;
+                    while bits != 0 {
+                        let b = bits.trailing_zeros() as usize;
+                        let lane = k * 64 + b;
+                        if lane < self.lanes {
+                            a.first[lane] = cyc;
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+        self.asserts = asserts;
     }
 
     pub fn signal_count(&self) -> usize {
@@ -1041,6 +1224,56 @@ mod tests {
         }
         assert_eq!(bp.total_toggles(), recount.iter().sum::<u64>());
         assert!(bp.total_toggles() > 0, "the design must toggle");
+    }
+
+    // SVA-lite assertions: a one-hot property on an FSM must hold on golden lanes
+    // and fire on a lane where a stuck-at fault breaks one-hotness, at the right
+    // cycle — and a tautological control assertion must never fire.
+    #[test]
+    fn bitparallel_assertions_catch_a_fault() {
+        let mut design = Design::new();
+        {
+            let mut d = design.module("Lock");
+            let clk = d.input("clk", uint(1));
+            let btn = d.input("btn", uint(1));
+            let s0 = d.reg("s0", uint(1));
+            let s1 = d.reg("s1", uint(1));
+            let s2 = d.reg("s2", uint(1));
+            let s3 = d.reg("s3", uint(1));
+            for r in [s0, s1, s2, s3] {
+                d.clock(r, clk);
+            }
+            d.next(s0, (s0.value() & !btn.value()) | (s2.value() & !btn.value()));
+            d.next(s1, (s0.value() & btn.value()) | (s1.value() & btn.value()));
+            d.next(s2, s1.value() & !btn.value());
+            d.next(s3, (s2.value() & btn.value()) | s3.value());
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "Lock").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let idx = |n: &str| program.signal_index(compiled.find_module("Lock").unwrap().signals.iter().find(|s| s.name == n).unwrap().handle).unwrap();
+        let (s0, s1, s2, s3) = (idx("s0"), idx("s1"), idx("s2"), idx("s3"));
+        let lanes = 4;
+        let mut bp = BitParallelSimulator::new(&machine, lanes).unwrap();
+        for l in 0..lanes {
+            bp.set_signal(idx("clk"), l, true);
+            bp.set_signal(s0, l, true);
+        }
+        bp.set_force(s2, 1, false); // lane 1 loses one-hotness at state 2
+        let oh = bp.add_assertion("onehot", AssertExpr::onehot(&[s0, s1, s2, s3]));
+        let ctrl = bp.add_assertion("taut", AssertExpr::implies(AssertExpr::sig(s3), AssertExpr::Const(true)));
+        for (cyc, &b) in [true, false, true, true, false].iter().enumerate() {
+            for l in 0..lanes {
+                bp.set_signal(idx("btn"), l, b);
+            }
+            bp.tick();
+            let _ = cyc;
+        }
+        assert!(!bp.assertion_fired(oh, 0), "golden lane 0 stays one-hot");
+        assert!(bp.assertion_fired(oh, 1), "faulted lane 1 breaks one-hot");
+        assert_eq!(bp.assertion_first_cycle(oh, 1), Some(1), "fails the cycle the FSM enters s2");
+        assert_eq!(bp.assertion_fail_lanes(oh), 1, "only lane 1");
+        assert_eq!(bp.assertion_fail_lanes(ctrl), 0, "tautology never fires");
     }
 
     // A stuck-at fault forced on a register must (a) clamp that register's
