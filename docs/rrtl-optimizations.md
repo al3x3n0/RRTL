@@ -2138,6 +2138,49 @@ comparator linear, but *no* order rescues a dense CRC system — that one is int
 representation, which is why it belongs to the matrix engines. Ordering sets how far the BDD engine reaches
 *within* its regime; the regime line sets where that regime ends.
 
+## 4m. Instrumentation without losing the moat
+
+Instrumentation is where batch simulators traditionally fall apart: a VCD/FST waveform *materializes* the full
+`lanes × cycles × signals` volume, so tracing a P-lane batch means dumping P copies of everything — the moat
+evaporates into I/O. The reconciliation is a single principle: **instrument the reduction, not the trace.**
+Every useful instrument is an *incremental, associative reduction* over that volume — kept in small on-device
+state, updated each tick with the *same lane-parallel ops as the sim*, and read back once at O(reduction-size)
+rather than O(cycles):
+
+| instrument | per-tick primitive | reduction | state |
+|---|---|---|---|
+| toggle / power | `popcount(state ⊕ prev)` | `Σ_t` | shadow + per-signal accumulator |
+| toggle coverage | `seen0 \|= ¬s; seen1 \|= s` | `OR_t` | 2 bits / signal |
+| event counter | `cnt += predicate` | `Σ_t` | one word |
+| assertion (SVA-lite) | sticky `fired \|= ¬prop` | `OR_t` + first-cycle | 1 bit + 1 word |
+| signature (MISR) | rolling hash-fold | streaming fold | one word / lane |
+
+These are the moat's *own* primitives — toggle counting is the XOR-popcount of §4i; the sticky per-lane
+divergence flag is exactly fault-sim detection (§4g.15); toggle activity is what activity-skipping already
+analyses (§4f). Instrumentation reuses the engine, so an instrumented batch run stays a batch run.
+
+**Toggle-based power/activity**, the first instance, on the bit-parallel engine. Dynamic power ∝
+Σ_net (toggles · C · V²f), so the engine primitive is *transition counting*: a `prev` shadow of the observed
+(post-settle) state, and per-signal accumulators updated each tick by `tog_acc[s] += popcount(state[s] ⊕ prev[s])`
+across the lane words — one `popcount` per signal-word per tick, aggregated across lanes, **zero per-cycle
+readback**. On the crc32 netlist (`examples/power_probe.rs`, 256 lanes × 200 cycles, 237 nets) the aggregate
+accumulator is **bit-exact against an independent per-lane, per-cycle recount** (5.8 M total transitions, ≈0.48
+transitions/net/cycle across the batch), and ranking nets by toggle count × fanout localizes where the switching
+energy goes — a per-design activity/energy estimate for the *whole batch* at the cost of one popcount per net
+per cycle. A unit test pins the accumulator against the recount, so the deliverable is correctness of the
+counts, not a throttle-sensitive throughput number.
+
+The honest boundary is *aggregate vs per-instance*. Summing toggles across lanes is free in the bit-parallel
+packing (`popcount` of the whole word); per-*instance* power — the datum a power-oriented design-space
+exploration wants ("which parameter point burns least?") — needs per-lane accumulators, which don't fit the
+1-bit-per-lane layout and cost a bit-extract (cheap on the SIMD/GPU engines, where lanes are already separate).
+And the fanout-as-capacitance weighting is a deliberately crude proxy; a real flow substitutes extracted or
+library capacitances, which the engine's raw toggle counts feed unchanged. The same reduction-not-trace
+discipline extends to the rest of the table — assertions and coverage are the fault-sim sticky-flag pattern, and
+a *golden-lane deep trace* (full waveform for lane 0 only, while lanes 1..P run uninstrumented) buys a
+debuggable trace without paying the batch tax — all composing onto the compiled AOT/GPU engines behind a
+compile-time flag, exactly as the fault-injection clamp did (§4g.15).
+
 ## 5. Single-design latency: register-cone partitioning
 
 For the *other* axis (one massive design, billions of cycles), RRTL has a RepCut-style

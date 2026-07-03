@@ -47,6 +47,14 @@ pub struct BitParallelSimulator {
     work: Vec<u64>,
     commit_dst: Vec<usize>,
     commit_val: Vec<u64>,
+    /// Toggle-count instrumentation (activity / power). `tog_prev` shadows the
+    /// last observed (post-settle) state; `tog_acc[sig]` accumulates the total
+    /// bit transitions of `sig` summed over ALL lanes and all instrumented ticks
+    /// — the moat-native aggregate: one lane-parallel `popcount` per signal-word
+    /// per tick, no per-cycle readback. Off (empty) until `enable_toggle_counting`.
+    tog_on: bool,
+    tog_prev: Vec<u64>,
+    tog_acc: Vec<u64>,
 }
 
 impl BitParallelSimulator {
@@ -98,6 +106,9 @@ impl BitParallelSimulator {
             work: Vec::new(),
             commit_dst: Vec::new(),
             commit_val: Vec::new(),
+            tog_on: false,
+            tog_prev: Vec::new(),
+            tog_acc: Vec::new(),
         })
     }
 
@@ -364,11 +375,57 @@ impl BitParallelSimulator {
         // the settle propagate them into the observable outputs.
         self.apply_forces();
         self.settle();
+        if self.tog_on {
+            self.accumulate_toggles();
+        }
     }
 
     pub fn tick_many(&mut self, steps: usize) {
         for _ in 0..steps {
             self.tick();
+        }
+    }
+
+    /// Start counting bit toggles (switching activity) for power/activity
+    /// estimation. Transitions are measured on the observed (post-settle) state,
+    /// against the state at the moment this is called — so the first instrumented
+    /// tick counts toggles from here. Aggregate across lanes; O(signals·words) of
+    /// added state, one `popcount` per signal-word per tick, zero readback.
+    pub fn enable_toggle_counting(&mut self) {
+        self.tog_prev = self.state.clone();
+        self.tog_acc = vec![0u64; self.num_signals];
+        self.tog_on = true;
+    }
+    /// Zero the accumulators and re-baseline the shadow to the current state
+    /// (e.g. to measure a specific window after warm-up).
+    pub fn reset_toggle_counts(&mut self) {
+        self.tog_prev.copy_from_slice(&self.state);
+        for a in &mut self.tog_acc {
+            *a = 0;
+        }
+    }
+    /// Total transitions of `sig` summed over all lanes and instrumented ticks.
+    pub fn toggle_count(&self, sig: usize) -> u64 {
+        self.tog_acc.get(sig).copied().unwrap_or(0)
+    }
+    /// Sum of all signals' toggle counts — the design's total switching activity.
+    pub fn total_toggles(&self) -> u64 {
+        self.tog_acc.iter().sum()
+    }
+    /// Accumulate this tick's per-signal toggles (`popcount` of `state ^ prev`
+    /// across the lane words) and re-baseline the shadow. Disjoint field access
+    /// (state read, prev read/write, acc write) — no aliasing.
+    fn accumulate_toggles(&mut self) {
+        let w = self.words;
+        for sig in 0..self.num_signals {
+            let base = sig * w;
+            let mut t = 0u64;
+            for k in 0..w {
+                let d = self.state[base + k] ^ self.tog_prev[base + k];
+                t += d.count_ones() as u64;
+                self.tog_prev[base + k] = self.state[base + k];
+            }
+            self.tog_acc[sig] += t;
         }
     }
 
@@ -928,6 +985,62 @@ mod tests {
                 assert_eq!(bp.get_signal(program.signal_index(h("o")).unwrap(), l), cv[l] & 1 == 1, "o@lane{l} cyc{cyc}");
             }
         }
+    }
+
+    // Aggregate toggle counting (activity/power) must equal an independent
+    // per-lane, per-cycle recount via get_signal — validates the popcount
+    // accumulation and the shadow-baseline bookkeeping.
+    #[test]
+    fn bitparallel_toggle_count_matches_recount() {
+        let mut design = Design::new();
+        {
+            let mut m = design.module("G");
+            let clk = m.input("clk", uint(1));
+            let a = m.input("a", uint(1));
+            let q = m.reg("q", uint(1));
+            let w = m.wire("w", uint(1));
+            m.clock(q, clk);
+            m.assign(w, a.value() ^ q.value());
+            m.next(q, w.value());
+            let o = m.output("o", uint(1));
+            m.assign(o, q.value());
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "G").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let h = |n: &str| compiled.find_module("G").unwrap().signals.iter().find(|s| s.name == n).unwrap().handle;
+        let idx = |n: &str| program.signal_index(h(n)).unwrap();
+        let nsig = program.signals.len();
+        let lanes = 70; // spans >1 word
+        let mut bp = BitParallelSimulator::new(&machine, lanes).unwrap();
+        for l in 0..lanes {
+            bp.set_signal(idx("clk"), l, true);
+        }
+        bp.enable_toggle_counting();
+        // Independent recount baseline = state at enable time.
+        let mut prev: Vec<Vec<bool>> = (0..nsig).map(|s| (0..lanes).map(|l| bp.get_signal(s, l)).collect()).collect();
+        let mut recount = vec![0u64; nsig];
+        for cyc in 0..40u64 {
+            for l in 0..lanes {
+                // per-lane changing input
+                bp.set_signal(idx("a"), l, ((cyc as usize + l) % 3) == 0);
+            }
+            bp.tick();
+            for s in 0..nsig {
+                for l in 0..lanes {
+                    let cur = bp.get_signal(s, l);
+                    if cur != prev[s][l] {
+                        recount[s] += 1;
+                        prev[s][l] = cur;
+                    }
+                }
+            }
+        }
+        for s in 0..nsig {
+            assert_eq!(bp.toggle_count(s), recount[s], "toggle count mismatch on signal {s}");
+        }
+        assert_eq!(bp.total_toggles(), recount.iter().sum::<u64>());
+        assert!(bp.total_toggles() > 0, "the design must toggle");
     }
 
     // A stuck-at fault forced on a register must (a) clamp that register's
