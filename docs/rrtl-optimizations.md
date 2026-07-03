@@ -946,6 +946,25 @@ level for compile latency (folded into the dylib cache stamp). The compile-wall 
 motivation: emission granularity is a first-class design axis for AOT simulators, exactly as partition
 granularity was for JIT compilation (§4g.9).
 
+**Multi-TU: parallel and incremental.** Once the tick is many independent functions, the same two wins as
+§4g.9 fall out for free. Each chunk is emitted as its own *translation unit* and compiled to a
+**content-addressed object** (`rrtl_bp_obj_<hash>.o`, the hash over source + opt level + compiler); the TUs
+compile **in parallel** (rayon over the clang invocations), and an object whose hash already exists is reused —
+so an unchanged chunk *never* recompiles. A driver TU forward-declares the chunk functions and links against
+them. Measured on picorv32 (`examples/aot_incremental_probe.rs`, clang `-O0` for a bounded comparable wall on a
+shared machine — ratios are the result, not the seconds):
+
+| regime | wall | vs cold |
+|---|---|---|
+| cold (all TUs, parallel) | 6.70 s | 1× |
+| warm (every object a cache hit) | 0.02 s | **312×** |
+| incremental (one chunk changed → 1 TU + relink) | 0.40 s | **17×** |
+
+So editing one cone of a large design re-pays only that cone's compile plus a link, and re-running an unchanged
+design is a dlopen of the cached library. This is the AOT-emission analog of the partitioned JIT's parallel +
+incremental compilation (§4g.9): the same structural idea — bound the unit, cache the unit — applied one layer
+down, at the C-translation-unit boundary.
+
 ### 4g.5 Lazy width-masking: clean/dirty tracking
 
 The single largest instruction class in an RTL simulator is the width-mask — the `& ((1<<w)-1)`

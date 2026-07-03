@@ -71,6 +71,10 @@ required-features = ["aot"]
 name = "fault_sim_picorv32_aot"
 required-features = ["aot"]
 
+[[example]]
+name = "aot_incremental_probe"
+required-features = ["aot"]
+
 [dev-dependencies]
 rrtl-sv-frontend = { path = "../rrtl-sv-frontend" }
 rrtl-riscv-asm = { path = "../rrtl-riscv-asm" }

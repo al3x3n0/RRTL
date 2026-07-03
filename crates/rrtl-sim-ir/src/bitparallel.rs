@@ -497,9 +497,9 @@ mod aot {
         force: bool,
     ) {
         if force {
-            writeln!(c, "static void {name}(u64* restrict st, const u64* restrict fm0, const u64* restrict fv0, long ng){{").ok();
+            writeln!(c, "void {name}(u64* restrict st, const u64* restrict fm0, const u64* restrict fv0, long ng){{").ok();
         } else {
-            writeln!(c, "static void {name}(u64* restrict st, long ng){{").ok();
+            writeln!(c, "void {name}(u64* restrict st, long ng){{").ok();
         }
         c.push_str(" for(long g=0;g<ng;g++){\n");
         writeln!(c, "  u64* restrict s = st + g*{ns};").ok();
@@ -536,7 +536,7 @@ mod aot {
         ncaps: usize,
         cap_slot: &std::collections::HashMap<usize, usize>,
     ) {
-        writeln!(c, "static void {name}(const u64* restrict st, u64* restrict nx, long ng){{").ok();
+        writeln!(c, "void {name}(const u64* restrict st, u64* restrict nx, long ng){{").ok();
         c.push_str(" for(long g=0;g<ng;g++){\n");
         writeln!(c, "  const u64* restrict s = st + g*{ns};").ok();
         writeln!(c, "  u64* restrict x = nx + g*{ncaps};").ok();
@@ -565,19 +565,16 @@ mod aot {
         c.push_str(" }\n}\n");
     }
 
-    /// Generate the PARTITIONED bit-parallel C: many small static functions
-    /// (settle chunks, capture chunks, commit) called in order by the
+    /// Generate the PARTITIONED bit-parallel C as SEPARATE TRANSLATION UNITS: each
+    /// settle/capture chunk is its own compilable `.c` (external-linkage function),
+    /// and one driver TU forward-declares them and calls them in order from
     /// `tick_bp(st, nx, ng, nc)` / `tick_bp_force(st, fm, fv, nx, ng, nc)`
-    /// drivers (`nx` = groups*NCAPS staging scratch, host-allocated). Same
-    /// semantics as the old monolithic emission — settle, capture, commit,
-    /// settle, with the interpreter's exact force-clamp points — but:
-    ///   * every function is ≤ ~CHUNK_INSTRS instrs → clang's superlinear
-    ///     register allocation is bounded (compile time linear in design size);
-    ///   * settle chunks are emitted ONCE and called twice per tick (the old
-    ///     emission duplicated the whole settle body);
-    ///   * the group loop lives inside each chunk, preserving across-group
-    ///     auto-vectorization.
-    pub fn generate_c(machine: &PackedMachineProgram, num_signals: usize) -> Result<(String, usize), ErrorReport> {
+    /// (`nx` = groups*ncaps staging scratch, host-allocated). Splitting into TUs
+    /// lets clang compile the chunks in PARALLEL and lets an unchanged chunk's
+    /// object be CACHED across rebuilds (incremental compile). Same semantics as
+    /// the single-file partitioned emission (settle, capture, commit, settle, with
+    /// the interpreter's exact force-clamp points).
+    pub fn generate_tus(machine: &PackedMachineProgram, num_signals: usize) -> Result<(Vec<String>, usize), ErrorReport> {
         let ns = num_signals;
         let comb = &machine.streams.comb;
         let next = &machine.streams.tick_next;
@@ -594,7 +591,6 @@ mod aot {
             cap_dsts.iter().enumerate().map(|(i, d)| (*d, i)).collect();
         let ncaps = cap_dsts.len();
 
-        let mut c = String::from("typedef unsigned long long u64;\n");
         let comb_chunks = chunk_packets(comb);
         let next_chunks = chunk_packets(next);
         let bad = validate_chunking(comb, &comb_chunks) + validate_chunking(next, &next_chunks);
@@ -603,14 +599,33 @@ mod aot {
                 "partitioned AOT: {bad} value refs cross chunk boundaries (scheduler contract violated)"
             )));
         }
+
+        let mut tus: Vec<String> = Vec::new();
+        // One TU per comb chunk (holds both the plain and force settle functions —
+        // they share the same packet range, so they change together anyway).
         for (k, r) in comb_chunks.iter().enumerate() {
+            let mut c = String::from("typedef unsigned long long u64;\n");
             emit_settle_chunk(&mut c, &format!("c{k}"), comb, r.clone(), ns, false);
             emit_settle_chunk(&mut c, &format!("cf{k}"), comb, r.clone(), ns, true);
+            tus.push(c);
         }
+        // One TU per capture chunk.
         for (k, r) in next_chunks.iter().enumerate() {
+            let mut c = String::from("typedef unsigned long long u64;\n");
             emit_capture_chunk(&mut c, &format!("n{k}"), next, r.clone(), ns, ncaps, &cap_slot);
+            tus.push(c);
         }
-        // Commit: copy staged next-states into the registers (plain + clamped).
+
+        // Driver TU: forward-declare the chunk functions, define commit/commitf,
+        // and the two tick entry points.
+        let mut c = String::from("typedef unsigned long long u64;\n");
+        for k in 0..comb_chunks.len() {
+            writeln!(c, "void c{k}(u64* restrict, long);").ok();
+            writeln!(c, "void cf{k}(u64* restrict, const u64* restrict, const u64* restrict, long);").ok();
+        }
+        for k in 0..next_chunks.len() {
+            writeln!(c, "void n{k}(const u64* restrict, u64* restrict, long);").ok();
+        }
         writeln!(c, "static void commit(u64* restrict st, const u64* restrict nx, long ng){{").ok();
         c.push_str(" for(long g=0;g<ng;g++){\n");
         writeln!(c, "  u64* restrict s = st + g*{ns}; const u64* restrict x = nx + g*{ncaps};").ok();
@@ -626,8 +641,6 @@ mod aot {
             writeln!(c, "  s[{dst}] = (x[{i}] & ~fm[{dst}]) | (fm[{dst}] & fv[{dst}]);").ok();
         }
         c.push_str(" }\n}\n");
-
-        // Drivers: settle, capture, commit, settle (chunks in topological order).
         let settle_calls = |c: &mut String, force: bool| {
             for k in 0..comb_chunks.len() {
                 if force {
@@ -655,7 +668,9 @@ mod aot {
         c.push_str("  commitf(st, nx, fm, fv, ng);\n");
         settle_calls(&mut c, true);
         c.push_str(" }\n}\n");
-        Ok((c, ncaps))
+        tus.push(c);
+
+        Ok((tus, ncaps))
     }
 }
 
@@ -690,33 +705,64 @@ impl BitParallelAot {
         let _ = BitParallelSimulator::new(machine, 64)?;
         let num_signals = machine.source.signals.len();
         let groups = lanes.max(1).div_ceil(64);
-        let (c, ncaps) = aot::generate_c(machine, num_signals)?;
+        let (tus, ncaps) = aot::generate_tus(machine, num_signals)?;
 
         // RRTL_BP_CC_OPT overrides the optimization level (default -O3). Huge
-        // netlists (e.g. picorv32's ~100k-line tick bodies) compile ~10x faster at
-        // -O1 — the right trade for correctness-mode runs; keep -O3 for throughput.
+        // netlists compile far faster at lower levels — the right trade for
+        // correctness-mode runs; keep -O3 for throughput.
         let opt = std::env::var("RRTL_BP_CC_OPT").unwrap_or_else(|_| "-O3".into());
-        let stamp = {
+        let cc = std::env::var("CC").unwrap_or_else(|_| "clang".into());
+        let hash = |s: &str| {
             let mut h = 0xcbf29ce484222325u64;
-            for byte in c.as_bytes().iter().chain(opt.as_bytes()) {
+            for byte in s.as_bytes().iter().chain(opt.as_bytes()).chain(cc.as_bytes()) {
                 h = (h ^ *byte as u64).wrapping_mul(0x100000001b3);
             }
             format!("{h:x}")
         };
         let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
         let dir = std::env::temp_dir();
-        let cpath = dir.join(format!("rrtl_bp_{stamp}.c"));
-        let libpath = dir.join(format!("librrtl_bp_{stamp}.{ext}"));
-        std::fs::write(&cpath, &c).map_err(|e| bp_err(format!("write C: {e}")))?;
-        let cc = std::env::var("CC").unwrap_or_else(|_| "clang".into());
-        let out = std::process::Command::new(&cc)
-            .args([opt.as_str(), "-shared", "-fPIC", "-o"])
-            .arg(&libpath)
-            .arg(&cpath)
-            .output()
-            .map_err(|e| bp_err(format!("spawn {cc}: {e}")))?;
-        if !out.status.success() {
-            return Err(bp_err(format!("{cc} -O3 failed: {}", String::from_utf8_lossy(&out.stderr))));
+
+        // Compile each TU to a content-addressed .o IN PARALLEL. An object whose
+        // hash already exists on disk is reused (incremental: an unchanged chunk
+        // never recompiles), so only edited/new chunks pay compile time.
+        use rayon::prelude::*;
+        let objs: Vec<Result<std::path::PathBuf, ErrorReport>> = tus
+            .par_iter()
+            .map(|src| {
+                let h = hash(src);
+                let opath = dir.join(format!("rrtl_bp_obj_{h}.o"));
+                if opath.exists() {
+                    return Ok(opath); // cache hit — skip clang entirely
+                }
+                let cpath = dir.join(format!("rrtl_bp_tu_{h}.c"));
+                std::fs::write(&cpath, src).map_err(|e| bp_err(format!("write TU: {e}")))?;
+                let out = std::process::Command::new(&cc)
+                    .args([opt.as_str(), "-c", "-fPIC", "-o"])
+                    .arg(&opath)
+                    .arg(&cpath)
+                    .output()
+                    .map_err(|e| bp_err(format!("spawn {cc}: {e}")))?;
+                if !out.status.success() {
+                    return Err(bp_err(format!("{cc} {opt} -c failed: {}", String::from_utf8_lossy(&out.stderr))));
+                }
+                Ok(opath)
+            })
+            .collect();
+        let objs: Vec<std::path::PathBuf> = objs.into_iter().collect::<Result<_, _>>()?;
+
+        // Link the objects into the dylib (cheap; named by the combined hash).
+        let lib_stamp = hash(&objs.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("|"));
+        let libpath = dir.join(format!("librrtl_bp_{lib_stamp}.{ext}"));
+        if !libpath.exists() {
+            let out = std::process::Command::new(&cc)
+                .args(["-shared", "-fPIC", "-o"])
+                .arg(&libpath)
+                .args(&objs)
+                .output()
+                .map_err(|e| bp_err(format!("spawn {cc} (link): {e}")))?;
+            if !out.status.success() {
+                return Err(bp_err(format!("{cc} link failed: {}", String::from_utf8_lossy(&out.stderr))));
+            }
         }
         let lib = unsafe { libloading::Library::new(&libpath) }.map_err(|e| bp_err(format!("dlopen: {e}")))?;
         let tick_fn = unsafe {
