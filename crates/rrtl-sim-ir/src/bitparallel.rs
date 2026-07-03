@@ -78,6 +78,13 @@ impl AssertExpr {
     }
 }
 
+/// One registered value-coverage group: which of the `2^|group|` values the
+/// group of signals ever took, over any lane and cycle.
+struct ValueCovState {
+    group: Vec<usize>,
+    seen: Vec<bool>,
+}
+
 /// One registered assertion's sticky per-lane state.
 struct AssertState {
     name: String,
@@ -136,6 +143,9 @@ pub struct BitParallelSimulator {
     misr_on: bool,
     misr_obs: Vec<usize>,
     misr_sig: Vec<u64>,
+    /// Value ("state") coverage groups: for a narrow set of signals (an FSM state
+    /// register, an enum), which of its `2^k` values were reached across the batch.
+    vcov: Vec<ValueCovState>,
 }
 
 impl BitParallelSimulator {
@@ -198,6 +208,7 @@ impl BitParallelSimulator {
             misr_on: false,
             misr_obs: Vec::new(),
             misr_sig: Vec::new(),
+            vcov: Vec::new(),
         })
     }
 
@@ -476,6 +487,9 @@ impl BitParallelSimulator {
         if self.misr_on {
             self.misr_step();
         }
+        for id in 0..self.vcov.len() {
+            self.observe_value_group(id);
+        }
         self.tick_count += 1;
     }
 
@@ -724,6 +738,67 @@ impl BitParallelSimulator {
             // multiple inputs: observed signal j → stage j.
             for (j, &s) in self.misr_obs.iter().enumerate() {
                 self.misr_sig[j * words + w] ^= self.state[s * words + w];
+            }
+        }
+    }
+
+    /// Track value ("state") coverage of a signal group: which of the `2^|group|`
+    /// values it took over any lane and cycle (bit `i` of the value = `group[i]`).
+    /// For a narrow group — an FSM state register, a small enum, a mode field —
+    /// this reports which states were reached and which are dead. Moat-native: each
+    /// value bin is a pure bitwise match across the lane words (no per-lane
+    /// extract), so cost is `2^k` bitwise ops, not per-lane branching — keep `k`
+    /// small (≤ ~16; asserts ≤ 24). Returns the coverage-group id.
+    pub fn enable_value_coverage(&mut self, group: &[usize]) -> usize {
+        assert!(group.len() <= 24, "value-coverage group too wide: 2^{} bins", group.len());
+        let id = self.vcov.len();
+        self.vcov.push(ValueCovState { group: group.to_vec(), seen: vec![false; 1usize << group.len()] });
+        self.observe_value_group(id);
+        id
+    }
+    /// Was `value` ever taken by coverage group `id`?
+    pub fn value_covered(&self, id: usize, value: u32) -> bool {
+        self.vcov[id].seen.get(value as usize).copied().unwrap_or(false)
+    }
+    /// (values reached, total = 2^|group|) for coverage group `id`.
+    pub fn value_coverage(&self, id: usize) -> (usize, usize) {
+        let s = &self.vcov[id].seen;
+        (s.iter().filter(|b| **b).count(), s.len())
+    }
+    /// The values coverage group `id` actually reached.
+    pub fn covered_values(&self, id: usize) -> Vec<u32> {
+        self.vcov[id].seen.iter().enumerate().filter(|(_, b)| **b).map(|(v, _)| v as u32).collect()
+    }
+    /// Fold this state into group `id`'s reached-value set: for each not-yet-seen
+    /// value `v`, does any valid lane hold the group `== v` this cycle? Matched by
+    /// `AND_i (v_i ? sig_i : ¬sig_i)` over the lane words — pure bitwise.
+    fn observe_value_group(&mut self, id: usize) {
+        let group = self.vcov[id].group.clone();
+        let (k, words) = (group.len(), self.words);
+        for v in 0..(1usize << k) {
+            if self.vcov[id].seen[v] {
+                continue;
+            }
+            let mut matched = false;
+            for w in 0..words {
+                let mut acc = self.lane_valid(w);
+                if acc == 0 {
+                    continue;
+                }
+                for (i, &sig) in group.iter().enumerate() {
+                    let sw = self.state[sig * words + w];
+                    acc &= if (v >> i) & 1 == 1 { sw } else { !sw };
+                    if acc == 0 {
+                        break;
+                    }
+                }
+                if acc != 0 {
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                self.vcov[id].seen[v] = true;
             }
         }
     }
@@ -1340,6 +1415,65 @@ mod tests {
         }
         assert_eq!(bp.total_toggles(), recount.iter().sum::<u64>());
         assert!(bp.total_toggles() > 0, "the design must toggle");
+    }
+
+    // Value (state) coverage: a one-hot FSM reaches its legal one-hot states and no
+    // illegal state on a clean run; a stuck-at that breaks one-hotness drives it
+    // into the illegal 0-state, which state coverage records.
+    #[test]
+    fn bitparallel_value_coverage_reaches_states_and_catches_illegal() {
+        let mut design = Design::new();
+        {
+            let mut d = design.module("Lock");
+            let clk = d.input("clk", uint(1));
+            let btn = d.input("btn", uint(1));
+            let s0 = d.reg("s0", uint(1));
+            let s1 = d.reg("s1", uint(1));
+            let s2 = d.reg("s2", uint(1));
+            let s3 = d.reg("s3", uint(1));
+            for r in [s0, s1, s2, s3] {
+                d.clock(r, clk);
+            }
+            d.next(s0, (s0.value() & !btn.value()) | (s2.value() & !btn.value()));
+            d.next(s1, (s0.value() & btn.value()) | (s1.value() & btn.value()));
+            d.next(s2, s1.value() & !btn.value());
+            d.next(s3, (s2.value() & btn.value()) | s3.value());
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "Lock").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let idx = |n: &str| program.signal_index(compiled.find_module("Lock").unwrap().signals.iter().find(|s| s.name == n).unwrap().handle).unwrap();
+        let grp = [idx("s0"), idx("s1"), idx("s2"), idx("s3")];
+        let seq = [true, false, true, true, false, true, false, false];
+        let run = |fault: bool| -> (BitParallelSimulator, usize) {
+            let lanes = 2;
+            let mut bp = BitParallelSimulator::new(&machine, lanes).unwrap();
+            for l in 0..lanes {
+                bp.set_signal(idx("clk"), l, true);
+                bp.set_signal(idx("s0"), l, true);
+            }
+            if fault {
+                bp.set_force(idx("s2"), 1, false);
+            }
+            let id = bp.enable_value_coverage(&grp);
+            for &b in &seq {
+                for l in 0..lanes {
+                    bp.set_signal(idx("btn"), l, b);
+                }
+                bp.tick();
+            }
+            (bp, id)
+        };
+        let (bp, id) = run(false);
+        for v in [1u32, 2, 4, 8] {
+            assert!(bp.value_covered(id, v), "legal state {v} reached");
+        }
+        assert!(!bp.value_covered(id, 0), "clean run never reaches the illegal 0-state");
+        let (cov, tot) = bp.value_coverage(id);
+        assert_eq!(tot, 16);
+        assert_eq!(cov, 4, "exactly the four legal one-hot states");
+        let (bpf, idf) = run(true);
+        assert!(bpf.value_covered(idf, 0), "the stuck-at drives the FSM into the illegal 0-state");
     }
 
     // MISR signature: identical-stimulus lanes get identical signatures; a lane

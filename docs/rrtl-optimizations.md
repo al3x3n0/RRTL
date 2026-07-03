@@ -2208,6 +2208,18 @@ lanes**, ~340 nets closed for free by diversifying the per-lane datapath values 
 loads, or touches CSRs). The aggregate `seen` masks are bit-exact against an independent per-lane, per-cycle
 recount (unit-tested), so coverage-closure-by-batch is a *measured* property, not an aspiration.
 
+**State (value) coverage** is the richer metric beyond toggle: not "did net *n* take both values" but "which
+*values* did a signal group take". For a narrow group — an FSM state register, a small enum, a mode field — this
+answers which states were reached and which are dead code. It stays moat-native by matching each value bin with
+pure bitwise ops rather than extracting per-lane values: bin *v* is covered iff `AND_i (v_i ? sig_i : ¬sig_i)`
+has any valid lane set this cycle, so the cost is `2^k` bitwise reductions (k = group width), no per-lane
+branching — cheap for the narrow groups this metric targets. On the one-hot unlock FSM
+(`examples/state_coverage_probe.rs`, group `{s0..s3}`, legal states = the one-hot values `{1,2,4,8}`) a single
+poor stimulus lane reaches **1/4** states, the diverse lane batch reaches **4/4** in one run (state coverage
+closes the same way toggle coverage does), bit-exact against a recount. And it composes with fault injection to
+find a bug the toggle metric cannot: a stuck-at-0 on `s2` breaks one-hotness, and state coverage records the
+**illegal `0000` "no-state"** being reached — a value the design should never take, surfaced as a covered bin.
+
 **MISR signature** is the reduction that unlocks *scale*. A fault campaign (or any golden-comparison run) normally
 detects divergence by comparing each lane's observed outputs to golden *every cycle* — per-cycle readback, the
 one thing a GPU or a long-running kernel most wants to avoid. A multiple-input signature register folds the whole
@@ -2403,13 +2415,15 @@ activity/power on crc32, the aggregate `popcount` accumulator bit-exact vs an in
 a fanout-weighted energy and hottest-net ranking) , `examples/assertion_probe.rs` (SVA-lite `onehot` assertion
 on a one-hot FSM composed with a stuck-at fault — fires on exactly the faulted lanes at the right cycle,
 bit-exact vs a recount), `examples/coverage_probe.rs` (toggle coverage vs stimulus breadth on crc32 and
-picorv32 — the batch union closes coverage, bit-exact vs a recount), `examples/misr_probe.rs` (a per-lane
+picorv32 — the batch union closes coverage, bit-exact vs a recount), `examples/state_coverage_probe.rs` (FSM
+state/value coverage — batch closes 1/4 → 4/4 states and a fault surfaces an illegal state, bit-exact vs a
+recount), `examples/misr_probe.rs` (a per-lane
 MISR signature reproducing per-cycle fault detection with one readback — verdicts identical to per-cycle, 48×
 compression), and `examples/opencl_misr_fault.rs` (the no-readback GPU fault campaign — one launch,
 `tick_force_misr`, GPU signature bit-identical to the interpreter's, verdicts identical, ~800× readback
 reduction). Unit-tested by `bitparallel_toggle_count_matches_recount`, `bitparallel_assertions_catch_a_fault`,
-`bitparallel_toggle_coverage_matches_recount`, `bitparallel_misr_signature_detects_divergence`, and (codegen)
-`misr_kernel_emits_signature_fold`.
+`bitparallel_toggle_coverage_matches_recount`, `bitparallel_value_coverage_reaches_states_and_catches_illegal`,
+`bitparallel_misr_signature_detects_divergence`, and (codegen) `misr_kernel_emits_signature_fold`.
 
 The bit-parallel gate-level engines (§4g.4b) are sized by `examples/bitparallel_probe.rs` (per-op 1-bit /
 bitwise fraction of a netlist) and compared five ways — interpreter, scalar and vector JIT, AOT, multicore —
