@@ -2208,6 +2208,21 @@ lanes**, ~340 nets closed for free by diversifying the per-lane datapath values 
 loads, or touches CSRs). The aggregate `seen` masks are bit-exact against an independent per-lane, per-cycle
 recount (unit-tested), so coverage-closure-by-batch is a *measured* property, not an aspiration.
 
+**MISR signature** is the reduction that unlocks *scale*. A fault campaign (or any golden-comparison run) normally
+detects divergence by comparing each lane's observed outputs to golden *every cycle* — per-cycle readback, the
+one thing a GPU or a long-running kernel most wants to avoid. A multiple-input signature register folds the whole
+observed lane×time stream into a per-lane 64-bit signature on-device (a Galois LFSR over GF(2⁶⁴), reduction poly
+x⁶⁴+x⁴+x³+x+1, with each observed signal XORed into a stage); at the end, a lane whose signature differs from
+golden diverged *somewhere*, detected in **one comparison per lane instead of one per cycle**. Stored bit-sliced —
+`sig[b]` is a lane-packed word holding signature bit `b` of every lane — the entire LFSR step is lane-parallel
+bitwise ops, moat-native. On the crc32 stuck-at campaign (`examples/misr_probe.rs`), running per-cycle comparison
+*and* the MISR in one pass, the MISR detection verdicts are **identical** to per-cycle detection (64/64 faults,
+both ways), while compressing 32 observed bits × 96 cycles = 3072 bits/lane into a **64-bit** signature (48×) read
+back *once*. The tradeoff is honest: the signature loses *which* cycle and *which* bit diverged (localization),
+and aliasing — distinct streams hashing equal — is ~2⁻⁶⁴, negligible for detection but non-zero. This is the
+primitive that lets the batch engines run many cycles per launch and read back only a tiny signature buffer,
+rather than the state every cycle: the difference between a detection *check* and a detection *stream*.
+
 ## 5. Single-design latency: register-cone partitioning
 
 For the *other* axis (one massive design, billions of cycles), RRTL has a RepCut-style
@@ -2375,10 +2390,11 @@ Instrumentation (§4m) is on the bit-parallel engine: `examples/power_probe.rs` 
 activity/power on crc32, the aggregate `popcount` accumulator bit-exact vs an independent per-lane recount, with
 a fanout-weighted energy and hottest-net ranking) , `examples/assertion_probe.rs` (SVA-lite `onehot` assertion
 on a one-hot FSM composed with a stuck-at fault — fires on exactly the faulted lanes at the right cycle,
-bit-exact vs a recount), and `examples/coverage_probe.rs` (toggle coverage vs stimulus breadth on crc32 and
-picorv32 — the batch union closes coverage, bit-exact vs a recount). Unit-tested by
-`bitparallel_toggle_count_matches_recount`, `bitparallel_assertions_catch_a_fault`, and
-`bitparallel_toggle_coverage_matches_recount`.
+bit-exact vs a recount), `examples/coverage_probe.rs` (toggle coverage vs stimulus breadth on crc32 and
+picorv32 — the batch union closes coverage, bit-exact vs a recount), and `examples/misr_probe.rs` (a per-lane
+MISR signature reproducing per-cycle fault detection with one readback — verdicts identical to per-cycle, 48×
+compression). Unit-tested by `bitparallel_toggle_count_matches_recount`, `bitparallel_assertions_catch_a_fault`,
+`bitparallel_toggle_coverage_matches_recount`, and `bitparallel_misr_signature_detects_divergence`.
 
 The bit-parallel gate-level engines (§4g.4b) are sized by `examples/bitparallel_probe.rs` (per-op 1-bit /
 bitwise fraction of a netlist) and compared five ways — interpreter, scalar and vector JIT, AOT, multicore —

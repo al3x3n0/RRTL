@@ -127,6 +127,15 @@ pub struct BitParallelSimulator {
     cov_on: bool,
     cov_seen0: Vec<bool>,
     cov_seen1: Vec<bool>,
+    /// MISR signature: a per-lane 64-bit multiple-input signature register that
+    /// folds the observed signals each cycle (a Galois LFSR over GF(2⁶⁴), reduction
+    /// poly x⁶⁴+x⁴+x³+x+1). Stored BIT-SLICED — `misr_sig[b*words + w]` holds bit
+    /// `b` of every lane's signature — so the whole LFSR step is lane-parallel
+    /// bitwise ops. Compresses the observed lane×time stream into one word per lane,
+    /// read back once (not per cycle); a signature mismatch = the streams diverged.
+    misr_on: bool,
+    misr_obs: Vec<usize>,
+    misr_sig: Vec<u64>,
 }
 
 impl BitParallelSimulator {
@@ -186,6 +195,9 @@ impl BitParallelSimulator {
             cov_on: false,
             cov_seen0: Vec::new(),
             cov_seen1: Vec::new(),
+            misr_on: false,
+            misr_obs: Vec::new(),
+            misr_sig: Vec::new(),
         })
     }
 
@@ -461,6 +473,9 @@ impl BitParallelSimulator {
         if self.cov_on {
             self.observe_coverage();
         }
+        if self.misr_on {
+            self.misr_step();
+        }
         self.tick_count += 1;
     }
 
@@ -666,6 +681,49 @@ impl BitParallelSimulator {
                 if !word & valid != 0 {
                     self.cov_seen0[sig] = true;
                 }
+            }
+        }
+    }
+
+    /// Start folding `observed` (≤ 64 signals) into a per-lane 64-bit MISR
+    /// signature each cycle. Instead of comparing observed outputs every cycle
+    /// (per-cycle readback), fold the whole observed lane×time stream into one word
+    /// per lane and read it back ONCE: a signature mismatch means the streams
+    /// diverged somewhere. The on-device detection primitive for scaling campaigns
+    /// past readback. Aliasing (distinct streams → same signature) is ~2⁻⁶⁴.
+    pub fn enable_misr(&mut self, observed: &[usize]) {
+        self.misr_obs = observed.iter().copied().take(64).collect();
+        self.misr_sig = vec![0u64; 64 * self.words];
+        self.misr_on = true;
+    }
+    /// The 64-bit MISR signature accumulated for `lane`.
+    pub fn misr_signature(&self, lane: usize) -> u64 {
+        let (wd, b) = (lane / 64, lane % 64);
+        let mut s = 0u64;
+        for bit in 0..64 {
+            s |= (((self.misr_sig[bit * self.words + wd] >> b) & 1) as u64) << bit;
+        }
+        s
+    }
+    /// One MISR step over all lanes: Galois LFSR ×x mod (x⁶⁴+x⁴+x³+x+1), with each
+    /// observed signal `j` XORed into stage `j`. Bit-sliced, so it's lane-parallel.
+    fn misr_step(&mut self) {
+        const TAPS: [usize; 4] = [0, 1, 3, 4]; // reduction poly x^64+x^4+x^3+x+1
+        let words = self.words;
+        for w in 0..words {
+            let carry = self.misr_sig[63 * words + w];
+            // s <<= 1 in bit-index (stage b takes stage b-1); stage 0 clears.
+            for b in (1..64).rev() {
+                self.misr_sig[b * words + w] = self.misr_sig[(b - 1) * words + w];
+            }
+            self.misr_sig[w] = 0;
+            // reduction: feedback carry into the tapped stages.
+            for &t in &TAPS {
+                self.misr_sig[t * words + w] ^= carry;
+            }
+            // multiple inputs: observed signal j → stage j.
+            for (j, &s) in self.misr_obs.iter().enumerate() {
+                self.misr_sig[j * words + w] ^= self.state[s * words + w];
             }
         }
     }
@@ -1282,6 +1340,51 @@ mod tests {
         }
         assert_eq!(bp.total_toggles(), recount.iter().sum::<u64>());
         assert!(bp.total_toggles() > 0, "the design must toggle");
+    }
+
+    // MISR signature: identical-stimulus lanes get identical signatures; a lane
+    // with a forced-divergent observed output gets a different one (fault detection
+    // by signature). Also: the signature is deterministic across runs.
+    #[test]
+    fn bitparallel_misr_signature_detects_divergence() {
+        let mut design = Design::new();
+        {
+            let mut m = design.module("G");
+            let clk = m.input("clk", uint(1));
+            let a = m.input("a", uint(1));
+            let q = m.reg("q", uint(1));
+            m.clock(q, clk);
+            m.next(q, a.value() ^ q.value());
+            let o = m.output("o", uint(1));
+            m.assign(o, q.value());
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "G").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let idx = |n: &str| program.signal_index(compiled.find_module("G").unwrap().signals.iter().find(|s| s.name == n).unwrap().handle).unwrap();
+        let run = || -> BitParallelSimulator {
+            let lanes = 3;
+            let mut bp = BitParallelSimulator::new(&machine, lanes).unwrap();
+            for l in 0..lanes {
+                bp.set_signal(idx("clk"), l, true);
+            }
+            bp.set_force(idx("q"), 2, true); // lane 2: q stuck-at-1 → o diverges
+            bp.enable_misr(&[idx("o")]);
+            for cyc in 0..12u64 {
+                for l in 0..lanes {
+                    bp.set_signal(idx("a"), l, cyc % 2 == 0); // SAME stimulus every lane
+                }
+                bp.tick();
+            }
+            bp
+        };
+        let bp = run();
+        let (g, l1, l2) = (bp.misr_signature(0), bp.misr_signature(1), bp.misr_signature(2));
+        assert_eq!(g, l1, "identical-stimulus lanes get identical signatures");
+        assert_ne!(g, l2, "the stuck-output lane diverges → different signature");
+        assert_ne!(g, 0, "signature is non-trivial");
+        // Determinism across an independent run.
+        assert_eq!(run().misr_signature(0), g, "signature is deterministic");
     }
 
     // Toggle coverage: a held-constant net (clk) is uncovered, a toggling net is
