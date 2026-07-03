@@ -917,6 +917,35 @@ reusable staging vectors (`commit_dst`/`commit_val`) filled and drained without 
 the borrow checker is satisfied by `mem::take`-ing the buffers out for the duration of the pass and putting them
 back. Net: the bit-parallel interpreter's steady state is now allocation-free per cycle.
 
+### 4g.4c The AOT compile wall, and partitioned emission
+
+Scaling the bit-parallel AOT to the picorv32 netlist (11,735 cells) hit a wall that the crc32-scale designs
+never showed: the emitter produced ONE monolithic tick function of ~50k instructions (twice — plain and
+fault-injection variants), and **clang's register allocator is superlinear in function size**. Measured on an
+M3: `-O3` was killed unfinished after **>47 CPU-minutes**, `-O1` unfinished after >15; even `-O0` took
+CPU-minutes. This is §4g.9's compile-wall, reappearing at the netlist scale — and the fix is the same idea,
+applied to emission: **partition the tick into many small functions**.
+
+The partitioned emitter (`generate_c`) chunks the packet schedule into `static` C functions of ~2k instructions
+each, with three design points that carry the correctness and the throughput:
+
+* **Chunk boundaries only after an effects-bearing packet.** The machine lowerer memoizes expressions per
+  *source* packet, so value-ids can cross the *machine* packets a source packet was scheduled into — but never
+  cross an effects boundary. Chunking there keeps every value reference inside one function's local scope
+  (a build-time validator asserts zero crossings; the constraint is structural, not hoped-for).
+* **The group loop lives inside each chunk**, so clang still auto-vectorizes across groups — the source of the
+  §4g.4b ~3.4× win — while each function stays small enough for linear-time register allocation.
+* **Settle chunks are emitted once and *called* twice** per tick (the monolith duplicated the entire settle
+  body), halving the generated C (5.2 MB → 2.6 MB on picorv32); register captures stage into a host-provided
+  scratch (`nx`) so the simultaneous-commit contract holds across chunk-call boundaries.
+
+The result on picorv32: **23 small functions, largest ~3.6k instrs, full `-O3` compile in 212 s** — versus
+unbounded (>47 CPU-min, killed) for the monolith — and the compiled engine is bit-exact (all differential
+tests, plus the full fault campaign in §4g.15). An `RRTL_BP_CC_OPT` env knob additionally trades optimization
+level for compile latency (folded into the dylib cache stamp). The compile-wall numbers double as the honest
+motivation: emission granularity is a first-class design axis for AOT simulators, exactly as partition
+granularity was for JIT compilation (§4g.9).
+
 ### 4g.5 Lazy width-masking: clean/dirty tracking
 
 The single largest instruction class in an RTL simulator is the width-mask — the `& ((1<<w)-1)`
@@ -1478,6 +1507,13 @@ coverage (the §4g.15 ground truth); a unit test additionally covers register fa
 lane isolation, and the post-`clear_forces` fast path, lane-for-lane against the interpreter. This closes the
 one gap where a moat workload was trapped on the (now frozen, reference-only) interpreter: fault simulation
 runs on the throughput engine.
+
+And at full scale (`examples/fault_sim_picorv32_aot.rs`, enabled by the partitioned emission of §4g.4c): the
+whole **picorv32 campaign — 3,194 faults + golden = 3,195 lanes — on the AOT at `-O3`**, compiled in 212 s and
+run for 400 cycles in ~31 s *including* the side-by-side interpreter it is checked against. Golden lane
+bit-exact vs the fault-free scalar reference; **all 3,194 per-fault verdicts identical to the interpreter
+campaign**; coverage 20.3% (648) — exactly the compute-and-store stimulus characterization above. The scale
+number the batch thesis promised: thousands of faults graded per sweep, on the fast engine, bit-exact.
 
 **And on the GPU.** The lane-parallel GPU kernels (§4i) get the same mechanism: `emit_kernel_force` emits a
 `tick_force(st, fm, fv, nl, ncyc)` variant in both CUDA and OpenCL — `fm`/`fv` are *lane-major* per-lane mask

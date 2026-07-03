@@ -29,7 +29,42 @@ fn main() {
     }
 }
 
+/// Do any instrs reference value-ids defined in an EARLIER packet? (Partitioned
+/// AOT emission chunks at packet boundaries with C locals — this must be zero.)
+fn cross_packet_refs(m: &PackedMachineProgram) -> usize {
+    use std::collections::HashMap;
+    let mut crossings = 0usize;
+    for block in [&m.streams.async_reset_comb, &m.streams.comb, &m.streams.tick_next, &m.streams.tick_commit] {
+        let mut def_pkt: HashMap<usize, usize> = HashMap::new();
+        for (pi, pkt) in block.packets.iter().enumerate() {
+            for instr in &pkt.instrs {
+                use rrtl_sim_ir::PackedInstrKind::*;
+                let mut refs: Vec<usize> = Vec::new();
+                match &instr.kind {
+                    Not(a) => refs.push(a.0),
+                    And(a, b) | Or(a, b) | Xor(a, b) => {
+                        refs.push(a.0);
+                        refs.push(b.0);
+                    }
+                    Mux { cond, then_value, else_value } => {
+                        refs.extend([cond.0, then_value.0, else_value.0]);
+                    }
+                    _ => {}
+                }
+                for r in refs {
+                    if def_pkt.get(&r).map(|d| *d != pi).unwrap_or(false) {
+                        crossings += 1;
+                    }
+                }
+                def_pkt.insert(instr.dst.0, pi);
+            }
+        }
+    }
+    crossings
+}
+
 fn report(name: &str, m: &PackedMachineProgram) {
+    println!("  cross-packet value refs: {}", cross_packet_refs(m));
     let count = |b: &rrtl_sim_ir::PackedBlock| -> (usize, usize) {
         (b.packets.len(), b.packets.iter().map(|p| p.instrs.len()).sum())
     };

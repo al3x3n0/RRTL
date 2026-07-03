@@ -391,104 +391,271 @@ mod aot {
         format!("{prefix}{}", v.0)
     }
 
-    /// Emit one block's instructions as C locals and its effects (comb stores or
-    /// register captures). `capture` selects register-capture mode. `force` adds a
-    /// per-lane stuck-at clamp after every comb store (masks `fm`/`fv` in scope),
-    /// mirroring the interpreter's comb-wire clamp points.
-    fn emit_block_c(code: &mut String, block: &PackedBlock, prefix: &str, capture: bool, caps: &mut Vec<usize>, force: bool) {
-        for pkt in &block.packets {
+    /// Target instruction count per emitted C function. clang's register
+    /// allocator is superlinear in function size — the 11,735-cell picorv32
+    /// netlist's ~50k-instr monolithic tick body took >45 CPU-min at -O3 and >15
+    /// at -O1 (unfinished, killed). Packet-atomic chunks of this size keep every
+    /// function small enough that compile time is linear in design size.
+    const CHUNK_INSTRS: usize = 2_000;
+
+    /// Split a block's packets into chunk ranges of ~CHUNK_INSTRS instructions.
+    /// A boundary is only legal AFTER an effects-bearing packet: the machine
+    /// lowerer memoizes expressions per SOURCE packet and a source packet's
+    /// instrs (scheduled across several machine packets, effects on the last)
+    /// may reference values from any of them — so value-ids can cross machine
+    /// packets, but never cross an effects boundary. Chunking there keeps every
+    /// cross-reference inside one function's local scope (validated below).
+    fn chunk_packets(block: &PackedBlock) -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
+        let (mut start, mut count) = (0usize, 0usize);
+        for (i, pkt) in block.packets.iter().enumerate() {
+            if count >= CHUNK_INSTRS && i > start && !block.packets[i - 1].effects.is_empty() {
+                out.push(start..i);
+                start = i;
+                count = 0;
+            }
+            count += pkt.instrs.len();
+        }
+        if start < block.packets.len() || out.is_empty() {
+            out.push(start..block.packets.len());
+        }
+        out
+    }
+
+    /// Every value reference must resolve within its own chunk (C locals don't
+    /// cross function scopes). Returns the number of violations — must be 0.
+    fn validate_chunking(block: &PackedBlock, chunks: &[std::ops::Range<usize>]) -> usize {
+        use std::collections::HashMap;
+        let mut pkt_chunk: Vec<usize> = vec![0; block.packets.len()];
+        for (k, r) in chunks.iter().enumerate() {
+            for p in r.clone() {
+                pkt_chunk[p] = k;
+            }
+        }
+        let mut def_chunk: HashMap<usize, usize> = HashMap::new();
+        let mut bad = 0usize;
+        for (pi, pkt) in block.packets.iter().enumerate() {
+            let ck = pkt_chunk[pi];
             for instr in &pkt.instrs {
                 use PackedInstrKind::*;
-                let p = prefix;
-                let rhs = match &instr.kind {
-                    Signal(s) => format!("s[{s}]"),
-                    Lit(w) => if w.first().copied().unwrap_or(0) & 1 == 1 { "~0ull".into() } else { "0ull".into() },
-                    Not(a) => format!("~{}", opref(p, *a)),
-                    And(a, b) => format!("({} & {})", opref(p, *a), opref(p, *b)),
-                    Or(a, b) => format!("({} | {})", opref(p, *a), opref(p, *b)),
-                    Xor(a, b) => format!("({} ^ {})", opref(p, *a), opref(p, *b)),
-                    Mux { cond, then_value, else_value } => {
-                        let (c, t, e) = (opref(p, *cond), opref(p, *then_value), opref(p, *else_value));
-                        format!("(({c} & {t}) | (~{c} & {e}))")
+                let mut refs: Vec<usize> = Vec::new();
+                match &instr.kind {
+                    Not(a) => refs.push(a.0),
+                    And(a, b) | Or(a, b) | Xor(a, b) => refs.extend([a.0, b.0]),
+                    Mux { cond, then_value, else_value } => refs.extend([cond.0, then_value.0, else_value.0]),
+                    _ => {}
+                }
+                for r in refs {
+                    if def_chunk.get(&r).map(|d| *d != ck).unwrap_or(false) {
+                        bad += 1;
                     }
-                    _ => "0ull".into(), // validated out in new()
-                };
-                writeln!(code, "  u64 {p}{} = {rhs};", instr.dst.0).ok();
+                }
+                def_chunk.insert(instr.dst.0, ck);
             }
             for eff in &pkt.effects {
-                match eff {
-                    PackedEffect::StoreSignal { dst, value } if !capture => {
-                        writeln!(code, "  s[{dst}] = {};", opref(prefix, *value)).ok();
-                        if force {
-                            writeln!(code, "  s[{dst}] = (s[{dst}] & ~fm[{dst}]) | (fm[{dst}] & fv[{dst}]);").ok();
-                        }
+                let v = match eff {
+                    PackedEffect::StoreSignal { value, .. } => Some(value.0),
+                    PackedEffect::CaptureReg { value, .. } => Some(value.0),
+                    PackedEffect::MemoryWrite { .. } => None,
+                };
+                if let Some(v) = v {
+                    if def_chunk.get(&v).map(|d| *d != ck).unwrap_or(false) {
+                        bad += 1;
                     }
-                    PackedEffect::CaptureReg { dst, value, reset } if capture => {
-                        let v = opref(prefix, *value);
-                        let nv = match reset {
-                            Some(r) => {
-                                let asserted = match r.polarity {
-                                    ResetPolarity::ActiveLow => format!("(~s[{}])", r.signal),
-                                    _ => format!("s[{}]", r.signal),
-                                };
-                                let rv = if r.value.first().copied().unwrap_or(0) & 1 == 1 { "~0ull" } else { "0ull" };
-                                format!("(({asserted} & {rv}) | (~{asserted} & {v}))")
-                            }
-                            None => v,
-                        };
-                        writeln!(code, "  u64 next_{dst} = {nv};").ok();
-                        caps.push(*dst);
-                    }
-                    _ => {}
                 }
             }
         }
+        bad
     }
 
-    /// Emit one full tick body (settle, capture, commit, settle) into `c`. With
-    /// `force`, per-lane stuck-at masks `fm`/`fv` clamp every comb store and every
-    /// committed register — the interpreter's exact clamp points.
-    fn emit_tick_body(c: &mut String, machine: &PackedMachineProgram, force: bool) {
-        let mut caps = Vec::new();
-        emit_block_c(c, &machine.streams.comb, "c", false, &mut caps, force);
-        caps.clear();
-        emit_block_c(c, &machine.streams.tick_next, "n", true, &mut caps, force);
-        for dst in &caps {
-            writeln!(c, "   s[{dst}] = next_{dst};").ok();
+    fn instr_rhs(p: &str, instr: &crate::PackedInstr) -> String {
+        use PackedInstrKind::*;
+        match &instr.kind {
+            Signal(s) => format!("s[{s}]"),
+            Lit(w) => if w.first().copied().unwrap_or(0) & 1 == 1 { "~0ull".into() } else { "0ull".into() },
+            Not(a) => format!("~{}", opref(p, *a)),
+            And(a, b) => format!("({} & {})", opref(p, *a), opref(p, *b)),
+            Or(a, b) => format!("({} | {})", opref(p, *a), opref(p, *b)),
+            Xor(a, b) => format!("({} ^ {})", opref(p, *a), opref(p, *b)),
+            Mux { cond, then_value, else_value } => {
+                let (c, t, e) = (opref(p, *cond), opref(p, *then_value), opref(p, *else_value));
+                format!("(({c} & {t}) | (~{c} & {e}))")
+            }
+            _ => "0ull".into(), // validated out in new()
         }
+    }
+
+    /// Emit one settle-chunk function: the group loop is INSIDE the chunk, so
+    /// clang still auto-vectorizes across groups (the §4g.4b win) while the
+    /// function stays small enough for linear-time register allocation.
+    fn emit_settle_chunk(
+        c: &mut String,
+        name: &str,
+        block: &PackedBlock,
+        range: std::ops::Range<usize>,
+        ns: usize,
+        force: bool,
+    ) {
         if force {
-            for dst in &caps {
-                writeln!(c, "   s[{dst}] = (s[{dst}] & ~fm[{dst}]) | (fm[{dst}] & fv[{dst}]);").ok();
+            writeln!(c, "static void {name}(u64* restrict st, const u64* restrict fm0, const u64* restrict fv0, long ng){{").ok();
+        } else {
+            writeln!(c, "static void {name}(u64* restrict st, long ng){{").ok();
+        }
+        c.push_str(" for(long g=0;g<ng;g++){\n");
+        writeln!(c, "  u64* restrict s = st + g*{ns};").ok();
+        if force {
+            writeln!(c, "  const u64* restrict fm = fm0 + g*{ns};").ok();
+            writeln!(c, "  const u64* restrict fv = fv0 + g*{ns};").ok();
+        }
+        for pkt in &block.packets[range] {
+            for instr in &pkt.instrs {
+                writeln!(c, "  u64 v{} = {};", instr.dst.0, instr_rhs("v", instr)).ok();
+            }
+            for eff in &pkt.effects {
+                if let PackedEffect::StoreSignal { dst, value } = eff {
+                    writeln!(c, "  s[{dst}] = v{};", value.0).ok();
+                    if force {
+                        writeln!(c, "  s[{dst}] = (s[{dst}] & ~fm[{dst}]) | (fm[{dst}] & fv[{dst}]);").ok();
+                    }
+                }
             }
         }
-        emit_block_c(c, &machine.streams.comb, "d", false, &mut Vec::new(), force);
+        c.push_str(" }\n}\n");
     }
 
-    /// Generate the bit-parallel C: `tick_bp(st, ng, nc)` with an inner group
-    /// loop clang can vectorize (each group = one u64 word = 64 lanes), plus a
-    /// `tick_bp_force(st, fm, fv, ng, nc)` variant with per-lane stuck-at clamps
-    /// (fault injection at AOT speed; the unforced path pays nothing for it).
-    pub fn generate_c(machine: &PackedMachineProgram, num_signals: usize) -> String {
+    /// Emit one capture-chunk function: computes register next-states from the
+    /// settled state and stages them into `nx[g*NCAPS + slot]` (all captures for
+    /// all groups complete before any commit — the simultaneous-commit contract
+    /// across chunk boundaries). Shared between the plain and force drivers.
+    fn emit_capture_chunk(
+        c: &mut String,
+        name: &str,
+        block: &PackedBlock,
+        range: std::ops::Range<usize>,
+        ns: usize,
+        ncaps: usize,
+        cap_slot: &std::collections::HashMap<usize, usize>,
+    ) {
+        writeln!(c, "static void {name}(const u64* restrict st, u64* restrict nx, long ng){{").ok();
+        c.push_str(" for(long g=0;g<ng;g++){\n");
+        writeln!(c, "  const u64* restrict s = st + g*{ns};").ok();
+        writeln!(c, "  u64* restrict x = nx + g*{ncaps};").ok();
+        for pkt in &block.packets[range] {
+            for instr in &pkt.instrs {
+                writeln!(c, "  u64 v{} = {};", instr.dst.0, instr_rhs("v", instr)).ok();
+            }
+            for eff in &pkt.effects {
+                if let PackedEffect::CaptureReg { dst, value, reset } = eff {
+                    let v = format!("v{}", value.0);
+                    let nv = match reset {
+                        Some(r) => {
+                            let asserted = match r.polarity {
+                                ResetPolarity::ActiveLow => format!("(~s[{}])", r.signal),
+                                _ => format!("s[{}]", r.signal),
+                            };
+                            let rv = if r.value.first().copied().unwrap_or(0) & 1 == 1 { "~0ull" } else { "0ull" };
+                            format!("(({asserted} & {rv}) | (~{asserted} & {v}))")
+                        }
+                        None => v,
+                    };
+                    writeln!(c, "  x[{}] = {nv};", cap_slot[dst]).ok();
+                }
+            }
+        }
+        c.push_str(" }\n}\n");
+    }
+
+    /// Generate the PARTITIONED bit-parallel C: many small static functions
+    /// (settle chunks, capture chunks, commit) called in order by the
+    /// `tick_bp(st, nx, ng, nc)` / `tick_bp_force(st, fm, fv, nx, ng, nc)`
+    /// drivers (`nx` = groups*NCAPS staging scratch, host-allocated). Same
+    /// semantics as the old monolithic emission — settle, capture, commit,
+    /// settle, with the interpreter's exact force-clamp points — but:
+    ///   * every function is ≤ ~CHUNK_INSTRS instrs → clang's superlinear
+    ///     register allocation is bounded (compile time linear in design size);
+    ///   * settle chunks are emitted ONCE and called twice per tick (the old
+    ///     emission duplicated the whole settle body);
+    ///   * the group loop lives inside each chunk, preserving across-group
+    ///     auto-vectorization.
+    pub fn generate_c(machine: &PackedMachineProgram, num_signals: usize) -> Result<(String, usize), ErrorReport> {
+        let ns = num_signals;
+        let comb = &machine.streams.comb;
+        let next = &machine.streams.tick_next;
+        // Dense capture-slot assignment (dst -> nx slot), in effect order.
+        let mut cap_dsts: Vec<usize> = Vec::new();
+        for pkt in &next.packets {
+            for eff in &pkt.effects {
+                if let PackedEffect::CaptureReg { dst, .. } = eff {
+                    cap_dsts.push(*dst);
+                }
+            }
+        }
+        let cap_slot: std::collections::HashMap<usize, usize> =
+            cap_dsts.iter().enumerate().map(|(i, d)| (*d, i)).collect();
+        let ncaps = cap_dsts.len();
+
         let mut c = String::from("typedef unsigned long long u64;\n");
-        writeln!(c, "void tick_bp(u64* restrict st, long ng, long nc){{").ok();
+        let comb_chunks = chunk_packets(comb);
+        let next_chunks = chunk_packets(next);
+        let bad = validate_chunking(comb, &comb_chunks) + validate_chunking(next, &next_chunks);
+        if bad != 0 {
+            return Err(super::bp_err(format!(
+                "partitioned AOT: {bad} value refs cross chunk boundaries (scheduler contract violated)"
+            )));
+        }
+        for (k, r) in comb_chunks.iter().enumerate() {
+            emit_settle_chunk(&mut c, &format!("c{k}"), comb, r.clone(), ns, false);
+            emit_settle_chunk(&mut c, &format!("cf{k}"), comb, r.clone(), ns, true);
+        }
+        for (k, r) in next_chunks.iter().enumerate() {
+            emit_capture_chunk(&mut c, &format!("n{k}"), next, r.clone(), ns, ncaps, &cap_slot);
+        }
+        // Commit: copy staged next-states into the registers (plain + clamped).
+        writeln!(c, "static void commit(u64* restrict st, const u64* restrict nx, long ng){{").ok();
+        c.push_str(" for(long g=0;g<ng;g++){\n");
+        writeln!(c, "  u64* restrict s = st + g*{ns}; const u64* restrict x = nx + g*{ncaps};").ok();
+        for (i, dst) in cap_dsts.iter().enumerate() {
+            writeln!(c, "  s[{dst}] = x[{i}];").ok();
+        }
+        c.push_str(" }\n}\n");
+        writeln!(c, "static void commitf(u64* restrict st, const u64* restrict nx, const u64* restrict fm0, const u64* restrict fv0, long ng){{").ok();
+        c.push_str(" for(long g=0;g<ng;g++){\n");
+        writeln!(c, "  u64* restrict s = st + g*{ns}; const u64* restrict x = nx + g*{ncaps};").ok();
+        writeln!(c, "  const u64* restrict fm = fm0 + g*{ns}; const u64* restrict fv = fv0 + g*{ns};").ok();
+        for (i, dst) in cap_dsts.iter().enumerate() {
+            writeln!(c, "  s[{dst}] = (x[{i}] & ~fm[{dst}]) | (fm[{dst}] & fv[{dst}]);").ok();
+        }
+        c.push_str(" }\n}\n");
+
+        // Drivers: settle, capture, commit, settle (chunks in topological order).
+        let settle_calls = |c: &mut String, force: bool| {
+            for k in 0..comb_chunks.len() {
+                if force {
+                    writeln!(c, "  cf{k}(st, fm, fv, ng);").ok();
+                } else {
+                    writeln!(c, "  c{k}(st, ng);").ok();
+                }
+            }
+        };
+        writeln!(c, "void tick_bp(u64* restrict st, u64* restrict nx, long ng, long nc){{").ok();
         c.push_str(" for(long _c=0;_c<nc;_c++){\n");
-        c.push_str("  for(long g=0;g<ng;g++){\n");
-        writeln!(c, "   u64* restrict s = st + g*{num_signals};").ok();
-        emit_tick_body(&mut c, machine, false);
-        c.push_str("  }\n }\n}\n");
-        writeln!(
-            c,
-            "void tick_bp_force(u64* restrict st, const u64* restrict fm0, const u64* restrict fv0, long ng, long nc){{"
-        )
-        .ok();
+        settle_calls(&mut c, false);
+        for k in 0..next_chunks.len() {
+            writeln!(c, "  n{k}(st, nx, ng);").ok();
+        }
+        c.push_str("  commit(st, nx, ng);\n");
+        settle_calls(&mut c, false);
+        c.push_str(" }\n}\n");
+        writeln!(c, "void tick_bp_force(u64* restrict st, const u64* restrict fm, const u64* restrict fv, u64* restrict nx, long ng, long nc){{").ok();
         c.push_str(" for(long _c=0;_c<nc;_c++){\n");
-        c.push_str("  for(long g=0;g<ng;g++){\n");
-        writeln!(c, "   u64* restrict s = st + g*{num_signals};").ok();
-        writeln!(c, "   const u64* restrict fm = fm0 + g*{num_signals};").ok();
-        writeln!(c, "   const u64* restrict fv = fv0 + g*{num_signals};").ok();
-        emit_tick_body(&mut c, machine, true);
-        c.push_str("  }\n }\n}\n");
-        c
+        settle_calls(&mut c, true);
+        for k in 0..next_chunks.len() {
+            writeln!(c, "  n{k}(st, nx, ng);").ok();
+        }
+        c.push_str("  commitf(st, nx, fm, fv, ng);\n");
+        settle_calls(&mut c, true);
+        c.push_str(" }\n}\n");
+        Ok((c, ncaps))
     }
 }
 
@@ -498,9 +665,13 @@ mod aot {
 #[cfg(feature = "aot")]
 pub struct BitParallelAot {
     _lib: libloading::Library,
-    tick_fn: extern "C" fn(*mut u64, i64, i64),
-    tick_force_fn: extern "C" fn(*mut u64, *const u64, *const u64, i64, i64),
+    tick_fn: extern "C" fn(*mut u64, *mut u64, i64, i64),
+    tick_force_fn: extern "C" fn(*mut u64, *const u64, *const u64, *mut u64, i64, i64),
     state: Vec<u64>,
+    /// Capture staging scratch (`groups * ncaps`), passed to the drivers so all
+    /// register next-states are computed before any commit across chunk calls.
+    nx: Vec<u64>,
+    ncaps: usize,
     /// Per-lane stuck-at masks (group-major, parallel to `state`): where
     /// `force_mask` has a bit set, the signal is clamped to `force_val`'s bit
     /// after every comb store and register commit. Empty until `set_force`.
@@ -519,11 +690,15 @@ impl BitParallelAot {
         let _ = BitParallelSimulator::new(machine, 64)?;
         let num_signals = machine.source.signals.len();
         let groups = lanes.max(1).div_ceil(64);
-        let c = aot::generate_c(machine, num_signals);
+        let (c, ncaps) = aot::generate_c(machine, num_signals)?;
 
+        // RRTL_BP_CC_OPT overrides the optimization level (default -O3). Huge
+        // netlists (e.g. picorv32's ~100k-line tick bodies) compile ~10x faster at
+        // -O1 — the right trade for correctness-mode runs; keep -O3 for throughput.
+        let opt = std::env::var("RRTL_BP_CC_OPT").unwrap_or_else(|_| "-O3".into());
         let stamp = {
             let mut h = 0xcbf29ce484222325u64;
-            for byte in c.as_bytes() {
+            for byte in c.as_bytes().iter().chain(opt.as_bytes()) {
                 h = (h ^ *byte as u64).wrapping_mul(0x100000001b3);
             }
             format!("{h:x}")
@@ -535,7 +710,7 @@ impl BitParallelAot {
         std::fs::write(&cpath, &c).map_err(|e| bp_err(format!("write C: {e}")))?;
         let cc = std::env::var("CC").unwrap_or_else(|_| "clang".into());
         let out = std::process::Command::new(&cc)
-            .args(["-O3", "-shared", "-fPIC", "-o"])
+            .args([opt.as_str(), "-shared", "-fPIC", "-o"])
             .arg(&libpath)
             .arg(&cpath)
             .output()
@@ -545,12 +720,12 @@ impl BitParallelAot {
         }
         let lib = unsafe { libloading::Library::new(&libpath) }.map_err(|e| bp_err(format!("dlopen: {e}")))?;
         let tick_fn = unsafe {
-            let sym: libloading::Symbol<extern "C" fn(*mut u64, i64, i64)> =
+            let sym: libloading::Symbol<extern "C" fn(*mut u64, *mut u64, i64, i64)> =
                 lib.get(b"tick_bp").map_err(|e| bp_err(format!("sym tick_bp: {e}")))?;
             *sym
         };
         let tick_force_fn = unsafe {
-            let sym: libloading::Symbol<extern "C" fn(*mut u64, *const u64, *const u64, i64, i64)> =
+            let sym: libloading::Symbol<extern "C" fn(*mut u64, *const u64, *const u64, *mut u64, i64, i64)> =
                 lib.get(b"tick_bp_force").map_err(|e| bp_err(format!("sym tick_bp_force: {e}")))?;
             *sym
         };
@@ -560,6 +735,10 @@ impl BitParallelAot {
             tick_fn,
             tick_force_fn,
             state: vec![0u64; words],
+            // ≥ groups words even when ncaps == 0 so the parallel group-chunk zip
+            // never truncates (the C never reads nx in that case).
+            nx: vec![0u64; (ncaps * groups).max(groups)],
+            ncaps,
             force_mask: vec![0u64; words],
             force_val: vec![0u64; words],
             any_force: false,
@@ -613,11 +792,12 @@ impl BitParallelAot {
                 self.state.as_mut_ptr(),
                 self.force_mask.as_ptr(),
                 self.force_val.as_ptr(),
+                self.nx.as_mut_ptr(),
                 self.groups as i64,
                 n as i64,
             );
         } else {
-            (self.tick_fn)(self.state.as_mut_ptr(), self.groups as i64, n as i64);
+            (self.tick_fn)(self.state.as_mut_ptr(), self.nx.as_mut_ptr(), self.groups as i64, n as i64);
         }
     }
 
@@ -628,23 +808,25 @@ impl BitParallelAot {
     pub fn tick_many_parallel(&mut self, n: usize) {
         use rayon::prelude::*;
         let ns = self.num_signals;
+        let ncaps = self.ncaps.max(1);
         // ~4 group-chunks per core for load balance; chunk on signal-slot boundary.
         let gpt = (self.groups / (rayon::current_num_threads() * 4)).max(1);
         if self.any_force {
             let f = self.tick_force_fn;
             self.state
                 .par_chunks_mut(ns * gpt)
+                .zip(self.nx.par_chunks_mut(ncaps * gpt))
                 .zip(self.force_mask.par_chunks(ns * gpt))
                 .zip(self.force_val.par_chunks(ns * gpt))
-                .for_each(|((chunk, fm), fv)| {
+                .for_each(|(((chunk, nx), fm), fv)| {
                     let g = (chunk.len() / ns) as i64;
-                    f(chunk.as_mut_ptr(), fm.as_ptr(), fv.as_ptr(), g, n as i64);
+                    f(chunk.as_mut_ptr(), fm.as_ptr(), fv.as_ptr(), nx.as_mut_ptr(), g, n as i64);
                 });
         } else {
             let f = self.tick_fn; // fn pointers are Send + Sync
-            self.state.par_chunks_mut(ns * gpt).for_each(|chunk| {
+            self.state.par_chunks_mut(ns * gpt).zip(self.nx.par_chunks_mut(ncaps * gpt)).for_each(|(chunk, nx)| {
                 let g = (chunk.len() / ns) as i64;
-                f(chunk.as_mut_ptr(), g, n as i64);
+                f(chunk.as_mut_ptr(), nx.as_mut_ptr(), g, n as i64);
             });
         }
     }
