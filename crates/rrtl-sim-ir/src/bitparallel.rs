@@ -121,6 +121,12 @@ pub struct BitParallelSimulator {
     /// timestamps their first violation.
     asserts: Vec<AssertState>,
     tick_count: u64,
+    /// Toggle coverage: per-signal "was ever observed 0 / 1" over ANY lane and
+    /// cycle (the union across the whole stimulus batch — batch closes coverage).
+    /// A net is toggle-covered iff both are set. Off (empty) until enabled.
+    cov_on: bool,
+    cov_seen0: Vec<bool>,
+    cov_seen1: Vec<bool>,
 }
 
 impl BitParallelSimulator {
@@ -177,6 +183,9 @@ impl BitParallelSimulator {
             tog_acc: Vec::new(),
             asserts: Vec::new(),
             tick_count: 0,
+            cov_on: false,
+            cov_seen0: Vec::new(),
+            cov_seen1: Vec::new(),
         })
     }
 
@@ -449,6 +458,9 @@ impl BitParallelSimulator {
         if !self.asserts.is_empty() {
             self.check_assertions();
         }
+        if self.cov_on {
+            self.observe_coverage();
+        }
         self.tick_count += 1;
     }
 
@@ -610,6 +622,52 @@ impl BitParallelSimulator {
             }
         }
         self.asserts = asserts;
+    }
+
+    /// Start toggle-coverage tracking: for each net, record whether it is ever
+    /// observed 0 and ever 1, over any lane and cycle. The current state seeds the
+    /// observation (initial/reset values count as seen). A net is *toggle-covered*
+    /// iff it took both values. Aggregate across lanes = the union of coverage over
+    /// the whole stimulus batch, so more lanes close more coverage.
+    pub fn enable_toggle_coverage(&mut self) {
+        self.cov_seen0 = vec![false; self.num_signals];
+        self.cov_seen1 = vec![false; self.num_signals];
+        self.cov_on = true;
+        self.observe_coverage();
+    }
+    /// Is `sig` toggle-covered (observed both 0 and 1)?
+    pub fn signal_toggled(&self, sig: usize) -> bool {
+        self.cov_seen0.get(sig).copied().unwrap_or(false) && self.cov_seen1.get(sig).copied().unwrap_or(false)
+    }
+    /// (covered nets, total nets) under toggle coverage.
+    pub fn toggle_coverage(&self) -> (usize, usize) {
+        let covered = (0..self.num_signals).filter(|&s| self.signal_toggled(s)).count();
+        (covered, self.num_signals)
+    }
+    /// Net indices that never toggled (stuck at one value across the whole batch).
+    pub fn uncovered_signals(&self) -> Vec<usize> {
+        (0..self.num_signals).filter(|&s| !self.signal_toggled(s)).collect()
+    }
+    /// Fold this state into the seen-0 / seen-1 masks (one OR-reduction per signal
+    /// over its lane words, masked to valid lanes).
+    fn observe_coverage(&mut self) {
+        let w = self.words;
+        for sig in 0..self.num_signals {
+            if self.cov_seen0[sig] && self.cov_seen1[sig] {
+                continue; // already fully covered
+            }
+            let base = sig * w;
+            for k in 0..w {
+                let valid = self.lane_valid(k);
+                let word = self.state[base + k];
+                if word & valid != 0 {
+                    self.cov_seen1[sig] = true;
+                }
+                if !word & valid != 0 {
+                    self.cov_seen0[sig] = true;
+                }
+            }
+        }
     }
 
     pub fn signal_count(&self) -> usize {
@@ -1224,6 +1282,63 @@ mod tests {
         }
         assert_eq!(bp.total_toggles(), recount.iter().sum::<u64>());
         assert!(bp.total_toggles() > 0, "the design must toggle");
+    }
+
+    // Toggle coverage: a held-constant net (clk) is uncovered, a toggling net is
+    // covered, and the aggregate seen-masks equal an independent recount.
+    #[test]
+    fn bitparallel_toggle_coverage_matches_recount() {
+        let mut design = Design::new();
+        {
+            let mut m = design.module("G");
+            let clk = m.input("clk", uint(1));
+            let a = m.input("a", uint(1));
+            let q = m.reg("q", uint(1));
+            let w = m.wire("w", uint(1));
+            m.clock(q, clk);
+            m.assign(w, a.value() ^ q.value());
+            m.next(q, w.value());
+        }
+        let compiled = compile(&design).unwrap();
+        let program = lower_to_packed_program(&compiled, "G").unwrap();
+        let machine = lower_to_machine_program(&program);
+        let idx = |n: &str| program.signal_index(compiled.find_module("G").unwrap().signals.iter().find(|s| s.name == n).unwrap().handle).unwrap();
+        let nsig = program.signals.len();
+        let lanes = 66;
+        let mut bp = BitParallelSimulator::new(&machine, lanes).unwrap();
+        for l in 0..lanes {
+            bp.set_signal(idx("clk"), l, true); // held high the whole run
+        }
+        bp.enable_toggle_coverage();
+        let (mut r0, mut r1) = (vec![false; nsig], vec![false; nsig]);
+        let obs = |bp: &BitParallelSimulator, r0: &mut [bool], r1: &mut [bool]| {
+            for s in 0..nsig {
+                for l in 0..lanes {
+                    if bp.get_signal(s, l) {
+                        r1[s] = true;
+                    } else {
+                        r0[s] = true;
+                    }
+                }
+            }
+        };
+        obs(&bp, &mut r0, &mut r1);
+        for cyc in 0..10u64 {
+            for l in 0..lanes {
+                bp.set_signal(idx("a"), l, ((cyc as usize + l) % 2) == 0);
+            }
+            bp.tick();
+            obs(&bp, &mut r0, &mut r1);
+        }
+        for s in 0..nsig {
+            assert_eq!(bp.signal_toggled(s), r0[s] && r1[s], "coverage mismatch on {s}");
+        }
+        assert!(!bp.signal_toggled(idx("clk")), "held-high clk never toggles");
+        assert!(bp.signal_toggled(idx("q")), "q toggles");
+        let (cov, tot) = bp.toggle_coverage();
+        assert_eq!(tot, nsig);
+        assert!(cov < nsig && cov > 0, "partial coverage (clk uncovered)");
+        assert!(bp.uncovered_signals().contains(&idx("clk")));
     }
 
     // SVA-lite assertions: a one-hot property on an FSM must hold on golden lanes

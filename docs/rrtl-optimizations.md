@@ -2194,6 +2194,20 @@ tautological control assertion never fires — and the sticky flags are **bit-ex
 per-lane, per-cycle recount** (unit-tested). Two instruments, both sticky-flag reductions over the lane×time
 volume, running together at the cost of a couple of bitwise ops per cycle: the batch stays a batch.
 
+**Toggle coverage** is the cheapest instrument, and it makes the batch axis pay in a way single-instance
+simulation cannot. A net is toggle-covered if it is ever observed both 0 and 1; the fold is
+`seen1[s] |= (any-valid-lane-high)`, `seen0[s] |= (any-valid-lane-low)` — one OR-reduction per signal per tick,
+two bits of state per net, `continue`-skipped once a net is fully covered. Because the reduction is aggregate
+*across lanes*, coverage is the **union over the whole stimulus batch**: P diverse stimuli in the lanes close the
+coverage of P independent runs in a single pass. On crc32 (`examples/coverage_probe.rs`, 6-cycle budget) a single
+stimulus lane reaches 231/237 nets and the batch closes it to 236/237 by 4 lanes — the lone residual being
+`clk`, which a cycle-based simulator legitimately never toggles (§4j). On picorv32 (12,144 nets, an 80-cycle
+compute-and-store loop) the effect is starker where coverage is actually hard: **40.1% at one lane → 42.9% at 64
+lanes**, ~340 nets closed for free by diversifying the per-lane datapath values in one run — and the plateau at
+~43% is the honest signature of a four-instruction stimulus, not of the instrument (the toy loop never branches,
+loads, or touches CSRs). The aggregate `seen` masks are bit-exact against an independent per-lane, per-cycle
+recount (unit-tested), so coverage-closure-by-batch is a *measured* property, not an aspiration.
+
 ## 5. Single-design latency: register-cone partitioning
 
 For the *other* axis (one massive design, billions of cycles), RRTL has a RepCut-style
@@ -2359,10 +2373,12 @@ bit-exact result.
 
 Instrumentation (§4m) is on the bit-parallel engine: `examples/power_probe.rs` (toggle-based
 activity/power on crc32, the aggregate `popcount` accumulator bit-exact vs an independent per-lane recount, with
-a fanout-weighted energy and hottest-net ranking) and `examples/assertion_probe.rs` (SVA-lite `onehot` assertion
+a fanout-weighted energy and hottest-net ranking) , `examples/assertion_probe.rs` (SVA-lite `onehot` assertion
 on a one-hot FSM composed with a stuck-at fault — fires on exactly the faulted lanes at the right cycle,
-bit-exact vs a recount). Unit-tested by `bitparallel_toggle_count_matches_recount` and
-`bitparallel_assertions_catch_a_fault`.
+bit-exact vs a recount), and `examples/coverage_probe.rs` (toggle coverage vs stimulus breadth on crc32 and
+picorv32 — the batch union closes coverage, bit-exact vs a recount). Unit-tested by
+`bitparallel_toggle_count_matches_recount`, `bitparallel_assertions_catch_a_fault`, and
+`bitparallel_toggle_coverage_matches_recount`.
 
 The bit-parallel gate-level engines (§4g.4b) are sized by `examples/bitparallel_probe.rs` (per-op 1-bit /
 bitwise fraction of a netlist) and compared five ways — interpreter, scalar and vector JIT, AOT, multicore —
