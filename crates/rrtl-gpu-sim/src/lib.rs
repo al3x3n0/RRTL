@@ -5555,14 +5555,14 @@ mod tests {
                 },
                 GpuTraceCheckOp {
                     step: 1,
-                    check_index: 2,
+                    check_index: 0,
                     signal: sum,
                     limb: 0,
                     expected: vec![7, 15],
                 },
                 GpuTraceCheckOp {
                     step: 1,
-                    check_index: 3,
+                    check_index: 1,
                     signal: eq,
                     limb: 0,
                     expected: vec![0, 0],
@@ -5587,6 +5587,23 @@ mod tests {
         assert!(second.timing.count_readback_ns > 0);
         assert_eq!(second.timing.full_readback_words, 0);
         assert_eq!(second.timing.full_readback_ns, 0);
+
+        // Check IDs are part of the template. With new IDs on step 1,
+        // replay must retain them in the step-indexed mismatch report.
+        let mut indexed = plan;
+        indexed.checks[2].check_index = 2;
+        indexed.checks[3].check_index = 3;
+        indexed.checks[3].expected[1] = 1;
+        let prepared = gpu
+            .prepare_lane_trace_replay(&indexed, GpuTraceReplayOptions { max_mismatches: 4 })
+            .unwrap();
+        assert_eq!(prepared.trace_layout(), "step-indexed");
+        let report = gpu.replay_prepared_lane_trace(&prepared).unwrap();
+        assert_eq!(report.mismatch_count, 1);
+        assert_eq!(report.mismatches.len(), 1);
+        let mismatch = &report.mismatches[0];
+        assert_eq!((mismatch.step, mismatch.check_index, mismatch.lane), (1, 3, 1));
+        assert_eq!((mismatch.expected, mismatch.actual), (1, 0));
     }
 
     #[test]
