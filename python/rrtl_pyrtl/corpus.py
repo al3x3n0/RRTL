@@ -747,29 +747,30 @@ def _run_profile_for_target(
             "profile",
         )
     )
-    gpu_combined = json.loads(
-        _run_cmd(
-            [
-                *pyrtl2rrtl,
-                "bench-gpu-combined",
-                str(export_path),
-                str(lane_trace_path),
-                "--repeat",
-                str(repeat),
-                "--warmup",
-                str(warmup),
-                *planner_calibration_args,
-            ],
-            name,
-            "profile",
+
+    def run_gpu_combined() -> dict[str, Any]:
+        return json.loads(
+            _run_cmd(
+                [
+                    *pyrtl2rrtl,
+                    "bench-gpu-combined",
+                    str(export_path),
+                    str(lane_trace_path),
+                    "--repeat",
+                    str(repeat),
+                    "--warmup",
+                    str(warmup),
+                    *planner_calibration_args,
+                ],
+                name,
+                "profile",
+            )
         )
-    )
-    gpu_trace = gpu_combined.get("static_trace") or {}
-    gpu_sweep = gpu_combined.get("option_sweep") or {}
-    gpu_measured = bench._annotate_measured_gpu_trace(
-        gpu_combined.get("measured_trace") or {},
-        gpu_sweep,
-    )
+
+    gpu_reports = bench._gpu_benchmark_reports(backend_plan, run_gpu_combined)
+    gpu_trace = gpu_reports.get("rrtl_gpu_trace")
+    gpu_sweep = gpu_reports.get("rrtl_gpu_option_sweep")
+    gpu_measured = gpu_reports.get("rrtl_gpu_measured_trace")
     unavailable = {
         "available": False,
         "replay_ns_best": 0,

@@ -6,6 +6,7 @@ representation. It does not try to translate Python source.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import importlib
 import json
 from typing import Any, IO
@@ -33,9 +34,9 @@ def export_block(
             "bitwidth": len(w),
         }
         if isinstance(w, wire.Const):
-            item["value"] = int(w.val)
+            item["value"] = _literal(w.val)
         if isinstance(w, wire.Register):
-            item["reset_value"] = int(getattr(w, "reset_value", 0) or 0)
+            item["reset_value"] = _literal(getattr(w, "reset_value", 0) or 0)
         wires.append(item)
 
     memories = []
@@ -230,22 +231,32 @@ def _op_param(net: pyrtl.LogicNet) -> Any:
     return net.op_param
 
 
+def _literal(value: int) -> int:
+    """Preserve bit 127 in the signed i128 literal field of the v1 schema."""
+    value = int(value)
+    if not -(1 << 127) <= value < 1 << 128:
+        raise ValueError(f"initializer does not fit in 128 bits: {value}")
+    return value if value < 1 << 127 else value - (1 << 128)
+
+
 def _memory_initial(mem: pyrtl.MemBlock) -> list[dict[str, int]]:
     if not isinstance(mem, pyrtl.RomBlock):
         return []
-    data = getattr(mem, "data", None)
-    if callable(data):
-        return []
 
-    depth = 1 << int(mem.addrwidth)
-    values = list(data)
-    if getattr(mem, "pad_with_zeros", False):
-        values = values + [0] * max(0, depth - len(values))
+    depth = 1 << mem.addrwidth
+    addresses = range(depth)
+    # Implicit padding is already zero in RRTL. Avoid expanding large sparse ROMs.
+    if mem.pad_with_zeros and isinstance(mem.data, Mapping):
+        addresses = sorted(a for a in mem.data if 0 <= a < depth)
+    elif mem.pad_with_zeros and isinstance(mem.data, Sequence):
+        addresses = range(min(depth, len(mem.data)))
 
-    out = []
-    for addr, value in enumerate(values[:depth]):
-        out.append({"addr": int(addr), "value": int(value)})
-    return out
+    # Read through PyRTL so functions, address maps, signed words and invalid
+    # entries have the same behavior as an actual simulation.
+    return [
+        {"addr": int(addr), "value": _literal(mem._get_read_data(addr))}
+        for addr in addresses
+    ]
 
 
 def _load_target(target: str) -> Any:

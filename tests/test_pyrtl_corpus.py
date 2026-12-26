@@ -301,6 +301,7 @@ class CorpusReportTests(unittest.TestCase):
                         "selected_threaded_layout": {
                             "workers": [{"backend": "simd-cpu", "lanes": 2}]
                         },
+                        "gpu_region_analysis": {},
                         "selected_gpu_options": {"workgroup_size": 64, "memory_layout": "lane-major"},
                     }
                 )
@@ -409,7 +410,7 @@ class CorpusReportTests(unittest.TestCase):
         self.assertEqual(runtime_profile["hot_profile_sweep"]["selected_candidate_name"], "backend-simd-cpu")
         commands = [call[0] for call in calls]
         profile_replay_commands = [cmd for cmd in commands if "bench-profile-replay" in cmd]
-        self.assertEqual(len(profile_replay_commands), 7)
+        self.assertEqual(len(profile_replay_commands), 6)
         self.assertTrue(any("backend-simd-cpu" in str(part) for cmd in profile_replay_commands for part in cmd))
         self.assertIn("3", profile_replay_commands[-1])
 
@@ -432,14 +433,6 @@ class CorpusReportTests(unittest.TestCase):
                 return json.dumps({"schema": "rrtl-pyrtl-backend-plan-v1"})
             if command == "bench-threaded-trace":
                 return json.dumps({"replay_ns_best": 10, "replay_ns_median": 11, "mismatch_count": 0})
-            if command == "bench-gpu-combined":
-                return json.dumps(
-                    {
-                        "static_trace": {"available": False, "replay_ns_best": 0, "mismatch_count": 0},
-                        "option_sweep": {},
-                        "measured_trace": {"available": False, "replay_ns_best": 0, "mismatch_count": 0},
-                    }
-                )
             if command == "bench-profile-replay":
                 raise RuntimeError("profiled profile_replay failed: profile rejected")
             raise AssertionError(f"unexpected command: {cmd}")
@@ -505,25 +498,6 @@ class CorpusReportTests(unittest.TestCase):
                         "replay_ns_best": 40,
                         "replay_ns_median": 41,
                         "mismatch_count": 0,
-                    }
-                )
-            if command == "bench-gpu-combined":
-                return json.dumps(
-                    {
-                        "schema": "rrtl-pyrtl-bench-gpu-combined-v1",
-                        "static_trace": {
-                            "available": False,
-                            "replay_ns_best": 0,
-                            "replay_ns_median": 0,
-                            "mismatch_count": 0,
-                        },
-                        "option_sweep": {"candidates": []},
-                        "measured_trace": {
-                            "available": False,
-                            "replay_ns_best": 0,
-                            "replay_ns_median": 0,
-                            "mismatch_count": 0,
-                        },
                     }
                 )
             if command == "bench-profile-replay":

@@ -9,12 +9,14 @@ import subprocess
 import time
 from pathlib import Path
 from statistics import median
-from typing import Any
+from typing import Any, Callable
 
 import pyrtl
 from pyrtl import wire
 
 from .export import export_block_json, simulate_lane_trace, simulate_trace
+
+_REPLAY_BACKENDS = ("scalar", "packed-cpu", "simd-cpu")
 
 
 def build_systolic_mac(
@@ -216,7 +218,7 @@ def run_benchmark(
         repeat=repeat,
         warmup=warmup,
         lanes=packed_lanes,
-        backends="scalar,packed-cpu,simd-cpu,jit-cpu",
+        backends=",".join(_REPLAY_BACKENDS),
     )
     rrtl_backend_plan = _run_plan_backends(
         pyrtl2rrtl,
@@ -241,19 +243,15 @@ def run_benchmark(
         repeat=repeat,
         warmup=warmup,
     )
-    rrtl_gpu_combined = _run_bench_gpu_combined(
-        pyrtl2rrtl,
-        export_path,
-        lane_trace_path,
-        repeat=repeat,
-        warmup=warmup,
+    gpu_reports = _gpu_benchmark_reports(
+        rrtl_backend_plan,
+        lambda: _run_bench_gpu_combined(
+            pyrtl2rrtl, export_path, lane_trace_path, repeat=repeat, warmup=warmup
+        ),
     )
-    rrtl_gpu = rrtl_gpu_combined["static_trace"]
-    rrtl_gpu_option_sweep = rrtl_gpu_combined["option_sweep"]
-    rrtl_gpu_measured = _annotate_measured_gpu_trace(
-        rrtl_gpu_combined["measured_trace"],
-        rrtl_gpu_option_sweep,
-    )
+    rrtl_gpu = gpu_reports.get("rrtl_gpu_trace")
+    rrtl_gpu_option_sweep = gpu_reports.get("rrtl_gpu_option_sweep")
+    rrtl_gpu_measured = gpu_reports.get("rrtl_gpu_measured_trace")
 
     speedup_best = _speedup(fast["run_ns_best"], rrtl["replay_ns_best"])
     speedup_median = _speedup(fast["run_ns_median"], rrtl["replay_ns_median"])
@@ -269,14 +267,13 @@ def run_benchmark(
     threaded_autotune_speedup_median = _speedup(
         fast["run_ns_median"], rrtl_threaded_autotune["replay_ns_median"]
     )
-    gpu_speedup_best = _speedup(fast["run_ns_best"], rrtl_gpu["replay_ns_best"])
-    gpu_speedup_median = _speedup(fast["run_ns_median"], rrtl_gpu["replay_ns_median"])
-    gpu_measured_speedup_best = _speedup(
-        fast["run_ns_best"], rrtl_gpu_measured["replay_ns_best"]
-    )
-    gpu_measured_speedup_median = _speedup(
-        fast["run_ns_median"], rrtl_gpu_measured["replay_ns_median"]
-    )
+    for name, result in (("gpu", rrtl_gpu), ("gpu_measured", rrtl_gpu_measured)):
+        if _valid_benchmark_report(result):
+            for stat in ("best", "median"):
+                if result.get(f"replay_ns_{stat}", 0) > 0:
+                    gpu_reports[f"{name}_speedup_{stat}"] = _speedup(
+                        fast[f"run_ns_{stat}"], result[f"replay_ns_{stat}"]
+                    )
     backend_plan_evaluation = evaluate_backend_plan(
         rrtl=rrtl,
         rrtl_packed=rrtl_packed,
@@ -321,10 +318,7 @@ def run_benchmark(
         "backend_plan_evaluation": backend_plan_evaluation,
         "rrtl_threaded_trace": rrtl_threaded,
         "rrtl_threaded_autotune_trace": rrtl_threaded_autotune,
-        "rrtl_gpu_trace": rrtl_gpu,
-        "rrtl_gpu_combined": rrtl_gpu_combined,
-        "rrtl_gpu_option_sweep": rrtl_gpu_option_sweep,
-        "rrtl_gpu_measured_trace": rrtl_gpu_measured,
+        **gpu_reports,
         "speedup_best": speedup_best,
         "speedup_median": speedup_median,
         "packed_speedup_best": packed_speedup_best,
@@ -335,10 +329,6 @@ def run_benchmark(
         "threaded_speedup_median": threaded_speedup_median,
         "threaded_autotune_speedup_best": threaded_autotune_speedup_best,
         "threaded_autotune_speedup_median": threaded_autotune_speedup_median,
-        "gpu_speedup_best": gpu_speedup_best,
-        "gpu_speedup_median": gpu_speedup_median,
-        "gpu_measured_speedup_best": gpu_measured_speedup_best,
-        "gpu_measured_speedup_median": gpu_measured_speedup_median,
     }
     runtime_profile = build_runtime_profile(report)
     report["runtime_profile"] = runtime_profile
@@ -706,7 +696,7 @@ def _hot_profile_sweep_candidates(
 ) -> list[dict[str, Any]]:
     candidates = []
     seen: set[str] = set()
-    for backend in ("scalar", "packed-cpu", "simd-cpu", "jit-cpu"):
+    for backend in _REPLAY_BACKENDS:
         profile = _candidate_runtime_profile(
             runtime_profile,
             f"rrtl_backend:{backend}",
@@ -2179,13 +2169,9 @@ def render_benchmark_markdown(report: dict[str, Any]) -> str:
             f"- Mismatches: {rrtl_gpu.get('mismatch_count', 0)}",
         ])
     if rrtl_gpu_option_sweep:
-        selected_index = rrtl_gpu_option_sweep.get("selected_candidate_index")
         candidates = rrtl_gpu_option_sweep.get("candidates") or []
-        selected = (
-            candidates[selected_index]
-            if isinstance(selected_index, int) and selected_index < len(candidates)
-            else {}
-        )
+        selected = _selected_gpu_candidate(rrtl_gpu_option_sweep)
+        selected_index = rrtl_gpu_option_sweep.get("selected_candidate_index") if selected else None
         selected_plan = selected.get("planned") or {}
         selected_options = selected_plan.get("options") or {}
         lines.extend([
@@ -2316,10 +2302,13 @@ def render_benchmark_markdown(report: dict[str, Any]) -> str:
         f"- Threaded independent-lane median speedup: {report.get('threaded_speedup_median', 0.0):.2f}x",
         f"- Threaded autotune best speedup: {report.get('threaded_autotune_speedup_best', 0.0):.2f}x",
         f"- Threaded autotune median speedup: {report.get('threaded_autotune_speedup_median', 0.0):.2f}x",
-        f"- GPU best speedup: {report.get('gpu_speedup_best', 0.0):.2f}x",
-        f"- GPU median speedup: {report.get('gpu_speedup_median', 0.0):.2f}x",
-        f"- GPU measured best speedup: {report.get('gpu_measured_speedup_best', 0.0):.2f}x",
-        f"- GPU measured median speedup: {report.get('gpu_measured_speedup_median', 0.0):.2f}x",
+    ])
+    for key, label in (("gpu", "GPU"), ("gpu_measured", "GPU measured")):
+        for stat in ("best", "median"):
+            speedup = report.get(f"{key}_speedup_{stat}")
+            if speedup is not None:
+                lines.append(f"- {label} {stat} speedup: {speedup:.2f}x")
+    lines.extend([
         f"- RRTL scalar mismatches: {rrtl['mismatch_count']}",
         f"- RRTL packed mismatches: {rrtl_packed['mismatch_count']}",
         f"- RRTL single-lane machine mismatches: {rrtl_single['mismatch_count']}",
@@ -2623,7 +2612,7 @@ def _evaluate_gpu_option_plan(
         (
             candidate
             for candidate in candidates
-            if _valid_gpu_option_candidate(candidate)
+            if _valid_benchmark_report(candidate)
         ),
         key=lambda candidate: (
             int(candidate.get("replay_ns_best") or 0),
@@ -2663,7 +2652,7 @@ def _evaluate_gpu_option_plan(
     feedback["planned_gpu_option_best_ns"] = int(
         planned_candidate.get("replay_ns_best") or 0
     )
-    if not _valid_gpu_option_candidate(planned_candidate):
+    if not _valid_benchmark_report(planned_candidate):
         feedback["gpu_option_miss_reason"] = "planned-option-invalid"
         return feedback
 
@@ -2673,14 +2662,6 @@ def _evaluate_gpu_option_plan(
         "none" if planned_index == best_index else "planned-gpu-option-slower"
     )
     return feedback
-
-
-def _valid_gpu_option_candidate(candidate: dict[str, Any]) -> bool:
-    return (
-        bool(candidate.get("available", True))
-        and int(candidate.get("mismatch_count") or 0) == 0
-        and int(candidate.get("replay_ns_best") or 0) > 0
-    )
 
 
 def _gpu_options_match(lhs: dict[str, Any], rhs: dict[str, Any]) -> bool:
@@ -2927,32 +2908,6 @@ def _run_bench_threaded_trace_with_workers(
     return json.loads(result.stdout)
 
 
-def _run_bench_gpu_trace(
-    pyrtl2rrtl: list[str],
-    export_path: Path,
-    lane_trace_path: Path,
-    *,
-    repeat: int,
-    warmup: int,
-) -> dict[str, Any]:
-    cmd = [
-        *pyrtl2rrtl,
-        "bench-gpu-trace",
-        str(export_path),
-        str(lane_trace_path),
-        "--repeat",
-        str(repeat),
-        "--warmup",
-        str(warmup),
-        "--plan-first",
-    ]
-    result = subprocess.run(cmd, text=True, capture_output=True)
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip()
-        raise RuntimeError(f"pyrtl2rrtl bench-gpu-trace failed: {detail}")
-    return json.loads(result.stdout)
-
-
 def _run_bench_gpu_combined(
     pyrtl2rrtl: list[str],
     export_path: Path,
@@ -2978,129 +2933,43 @@ def _run_bench_gpu_combined(
     return json.loads(result.stdout)
 
 
-def _annotate_measured_gpu_trace(
-    report: dict[str, Any],
-    sweep: dict[str, Any],
-) -> dict[str, Any]:
-    selected_index = sweep.get("selected_candidate_index")
+def _selected_gpu_candidate(sweep: dict[str, Any]) -> dict[str, Any]:
+    index = sweep.get("selected_candidate_index")
     candidates = sweep.get("candidates") or []
-    if isinstance(selected_index, int) and selected_index < len(candidates):
-        options = (candidates[selected_index].get("planned") or {}).get("options") or {}
-        report = dict(report)
-        report["selected_gpu_option_index"] = selected_index
-        report["selected_gpu_options"] = options
-    return report
+    if type(index) is not int or not 0 <= index < len(candidates):
+        return {}
+    candidate = candidates[index]
+    if candidate.get("candidate_index", index) != index or not _valid_benchmark_report(candidate):
+        return {}
+    return candidate
 
 
-def _run_bench_gpu_measured_trace(
-    pyrtl2rrtl: list[str],
-    export_path: Path,
-    lane_trace_path: Path,
-    sweep: dict[str, Any],
-    *,
-    repeat: int,
-    warmup: int,
+def _gpu_benchmark_reports(
+    plan: dict[str, Any],
+    run_combined: Callable[[], dict[str, Any]],
 ) -> dict[str, Any]:
-    selected_index = sweep.get("selected_candidate_index")
-    candidates = sweep.get("candidates") or []
-    if not isinstance(selected_index, int) or selected_index >= len(candidates):
-        return _empty_measured_gpu_trace(sweep, "gpu-measured-option-not-selected")
-    selected = candidates[selected_index]
-    if not _valid_gpu_option_candidate(selected):
-        return _empty_measured_gpu_trace(sweep, "gpu-measured-option-invalid")
-    options = (selected.get("planned") or {}).get("options") or {}
-    report = _run_bench_gpu_trace_with_options(
-        pyrtl2rrtl,
-        export_path,
-        lane_trace_path,
-        options,
-        repeat=repeat,
-        warmup=warmup,
-    )
-    report["selected_gpu_option_index"] = selected_index
-    report["selected_gpu_options"] = options
-    return report
-
-
-def _empty_measured_gpu_trace(sweep: dict[str, Any], error: str) -> dict[str, Any]:
+    # Only plans from CLIs with the generated-shader replay command include this field.
+    if "gpu_region_analysis" not in plan:
+        return {}
+    combined = run_combined()
+    sweep = combined["option_sweep"]
+    measured = combined["measured_trace"]
+    selected = _selected_gpu_candidate(sweep)
+    if selected:
+        measured = {
+            **measured,
+            "selected_gpu_option_index": sweep["selected_candidate_index"],
+            "selected_gpu_options": (selected.get("planned") or {}).get("options") or {},
+        }
+    elif _valid_benchmark_report(measured):
+        # A trace without a usable option cannot be replayed as a winning profile.
+        measured = {**measured, "available": False, "error": "gpu-measured-option-invalid"}
     return {
-        "schema": "rrtl-pyrtl-bench-gpu-trace-v1",
-        "steps": sweep.get("steps", 0),
-        "lanes": sweep.get("lanes", 0),
-        "repeat": sweep.get("repeat", 0),
-        "warmup": sweep.get("warmup", 0),
-        "import_ns": 0,
-        "setup_ns": 0,
-        "available": False,
-        "error": error,
-        "backend_affinity": {},
-        "gpu_region_analysis": {},
-        "shader_stats": {},
-        "gpu_replay_mode": "fused-kernel",
-        "gpu_timing": {},
-        "replay_ns_samples": [],
-        "replay_ns_best": 0,
-        "replay_ns_median": 0,
-        "mismatch_count": 0,
-        "mismatches": [],
+        "rrtl_gpu_trace": combined["static_trace"],
+        "rrtl_gpu_combined": combined,
+        "rrtl_gpu_option_sweep": sweep,
+        "rrtl_gpu_measured_trace": measured,
     }
-
-
-def _run_bench_gpu_trace_with_options(
-    pyrtl2rrtl: list[str],
-    export_path: Path,
-    lane_trace_path: Path,
-    options: dict[str, Any],
-    *,
-    repeat: int,
-    warmup: int,
-) -> dict[str, Any]:
-    cmd = [
-        *pyrtl2rrtl,
-        "bench-gpu-trace",
-        str(export_path),
-        str(lane_trace_path),
-        "--repeat",
-        str(repeat),
-        "--warmup",
-        str(warmup),
-        "--workgroup-size",
-        str(options.get("workgroup_size", 128)),
-        "--memory-layout",
-        str(options.get("memory_layout", "lane-major")),
-    ]
-    if options.get("reuse_temporaries", False):
-        cmd.append("--reuse-temporaries")
-    result = subprocess.run(cmd, text=True, capture_output=True)
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip()
-        raise RuntimeError(f"pyrtl2rrtl bench-gpu-trace failed: {detail}")
-    return json.loads(result.stdout)
-
-
-def _run_bench_gpu_options(
-    pyrtl2rrtl: list[str],
-    export_path: Path,
-    lane_trace_path: Path,
-    *,
-    repeat: int,
-    warmup: int,
-) -> dict[str, Any]:
-    cmd = [
-        *pyrtl2rrtl,
-        "bench-gpu-options",
-        str(export_path),
-        str(lane_trace_path),
-        "--repeat",
-        str(repeat),
-        "--warmup",
-        str(warmup),
-    ]
-    result = subprocess.run(cmd, text=True, capture_output=True)
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip()
-        raise RuntimeError(f"pyrtl2rrtl bench-gpu-options failed: {detail}")
-    return json.loads(result.stdout)
 
 
 def _fit_signed(value, width: int):
@@ -3297,10 +3166,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"threaded_median_speedup: {report['threaded_speedup_median']:.2f}x")
     print(f"threaded_autotune_best_speedup: {report['threaded_autotune_speedup_best']:.2f}x")
     print(f"threaded_autotune_median_speedup: {report['threaded_autotune_speedup_median']:.2f}x")
-    print(f"gpu_best_speedup: {report['gpu_speedup_best']:.2f}x")
-    print(f"gpu_median_speedup: {report['gpu_speedup_median']:.2f}x")
-    print(f"gpu_measured_best_speedup: {report['gpu_measured_speedup_best']:.2f}x")
-    print(f"gpu_measured_median_speedup: {report['gpu_measured_speedup_median']:.2f}x")
+    for key in ("gpu", "gpu_measured"):
+        for stat in ("best", "median"):
+            speedup = report.get(f"{key}_speedup_{stat}")
+            if speedup is not None:
+                print(f"{key}_{stat}_speedup: {speedup:.2f}x")
     if "hot_profile_replay" in report["outputs"]:
         print(f"hot_profile_replay: {report['outputs']['hot_profile_replay']}")
     return 0

@@ -515,7 +515,6 @@ class BenchTests(unittest.TestCase):
                     "backend-scalar": (90, 45.0, "rrtl_backend:scalar"),
                     "backend-packed-cpu": (80, 40.0, "rrtl_backend:packed-cpu"),
                     "backend-simd-cpu": (70, 35.0, "rrtl_backend:simd-cpu"),
-                    "backend-jit-cpu": (120, 60.0, "rrtl_backend:jit-cpu"),
                     "planned-threaded": (55, 27.5, "rrtl_threaded_autotune_trace"),
                     "autotuned-threaded": (50, 25.0, "rrtl_threaded_autotune_trace"),
                     "measured-gpu": (44, 5.5, "rrtl_gpu_measured_trace"),
@@ -647,7 +646,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(report["profile_replay_hot"]["hot_replay_ns_best"], 44)
         self.assertEqual(report["profile_replay_hot"]["setup_ns_total"], 220)
         self.assertEqual(report["profile_replay_hot"]["setup_to_hot_ratio"], 5.0)
-        self.assertEqual(report["profile_replay_hot_sweep"]["valid_candidate_count"], 7)
+        self.assertEqual(report["profile_replay_hot_sweep"]["valid_candidate_count"], 6)
         self.assertEqual(report["profile_replay_hot_sweep"]["selected_candidate_name"], "measured-gpu")
         self.assertEqual(
             bench_json["outputs"]["hot_profile_replay"],
@@ -661,7 +660,7 @@ class BenchTests(unittest.TestCase):
             report["gpu_measured_speedup_best"],
             report["pyrtl_fast"]["run_ns_best"] / 45,
         )
-        self.assertEqual(report["gpu_speedup_best"], 0.0)
+        self.assertNotIn("gpu_speedup_best", report)
         self.assertEqual(
             report["backend_plan_evaluation"]["fastest_rrtl_available"]["name"],
             "rrtl_threaded_trace",
@@ -861,11 +860,13 @@ class BenchTests(unittest.TestCase):
         self.assertIn("RRTL backend simd-cpu mismatches: 0", bench_md)
         self.assertIn("## Replay Workload", bench_md)
         self.assertIn("Estimated lane work units: 42", bench_md)
-        self.assertEqual(run.call_count, 15)
+        self.assertEqual(run.call_count, 14)
         self.assertIn("bench-trace", run.call_args_list[0].args[0])
         self.assertIn("bench-packed-trace", run.call_args_list[1].args[0])
         self.assertIn("bench-single-trace", run.call_args_list[2].args[0])
-        self.assertIn("bench-backends", run.call_args_list[3].args[0])
+        backend_cmd = run.call_args_list[3].args[0]
+        self.assertIn("bench-backends", backend_cmd)
+        self.assertIn("scalar,packed-cpu,simd-cpu", backend_cmd)
         self.assertIn("plan-backends", run.call_args_list[4].args[0])
         self.assertIn("bench-threaded-trace", run.call_args_list[5].args[0])
         self.assertIn("--plan-first", run.call_args_list[5].args[0])
@@ -877,74 +878,57 @@ class BenchTests(unittest.TestCase):
         self.assertIn("bench-gpu-combined", gpu_cmd)
         self.assertNotIn("--plan-first", gpu_cmd)
         hot_cmds = [call.args[0] for call in run.call_args_list[8:]]
-        self.assertEqual(len(hot_cmds), 7)
+        self.assertEqual(len(hot_cmds), 6)
         self.assertTrue(all("bench-profile-replay" in cmd for cmd in hot_cmds))
         self.assertTrue(any("measured-gpu" in str(part) for cmd in hot_cmds for part in cmd))
         self.assertTrue(all("5" in cmd for cmd in hot_cmds))
         self.assertIn("--lanes", run.call_args_list[1].args[0])
         self.assertIn("2", run.call_args_list[1].args[0])
 
-    def test_run_bench_gpu_trace_with_options_passes_reuse_temporaries(self):
-        completed = mock.Mock(
-            returncode=0,
-            stdout=json.dumps(
-                {
-                    "schema": "rrtl-pyrtl-bench-gpu-trace-v1",
-                    "available": True,
-                    "replay_ns_best": 10,
-                    "replay_ns_median": 10,
-                    "mismatch_count": 0,
-                }
-            ),
-            stderr="",
-        )
-        with mock.patch("rrtl_pyrtl.bench.subprocess.run", return_value=completed) as run:
-            report = bench._run_bench_gpu_trace_with_options(
-                ["pyrtl2rrtl"],
-                Path("export.json"),
-                Path("lane_trace.json"),
-                {
-                    "workgroup_size": 128,
-                    "memory_layout": "lane-major",
-                    "reuse_temporaries": True,
-                },
-                repeat=2,
-                warmup=1,
-            )
-
-        cmd = run.call_args.args[0]
-        self.assertEqual(report["replay_ns_best"], 10)
-        self.assertIn("--workgroup-size", cmd)
-        self.assertIn("128", cmd)
-        self.assertIn("--memory-layout", cmd)
-        self.assertIn("lane-major", cmd)
-        self.assertIn("--reuse-temporaries", cmd)
-        self.assertNotIn("--plan-first", cmd)
-
-    def test_run_bench_gpu_measured_trace_skips_without_valid_winner(self):
-        sweep = {
-            "schema": "rrtl-pyrtl-bench-gpu-options-v1",
-            "steps": 4,
-            "lanes": 2,
-            "repeat": 2,
-            "warmup": 1,
-            "selected_candidate_index": None,
-            "candidates": [],
-        }
-        with mock.patch("rrtl_pyrtl.bench.subprocess.run") as run:
-            report = bench._run_bench_gpu_measured_trace(
-                ["pyrtl2rrtl"],
-                Path("export.json"),
-                Path("lane_trace.json"),
-                sweep,
-                repeat=2,
-                warmup=1,
-            )
-
+    def test_cpu_plan_skips_gpu_command(self):
+        run = mock.Mock()
+        self.assertEqual(bench._gpu_benchmark_reports({}, run), {})
         run.assert_not_called()
-        self.assertFalse(report["available"])
-        self.assertEqual(report["error"], "gpu-measured-option-not-selected")
-        self.assertEqual(report["replay_ns_best"], 0)
+
+    def test_gpu_combined_preserves_the_measured_option(self):
+        options = {"workgroup_size": 128, "memory_layout": "lane-major", "reuse_temporaries": True}
+        result = {
+            "static_trace": {},
+            "option_sweep": {
+                "selected_candidate_index": 0,
+                "candidates": [{"replay_ns_best": 10, "planned": {"options": options}}],
+            },
+            "measured_trace": {"replay_ns_best": 11},
+        }
+        run = mock.Mock(return_value=result)
+        reports = bench._gpu_benchmark_reports({"gpu_region_analysis": {}}, run)
+        run.assert_called_once_with()
+        measured = reports["rrtl_gpu_measured_trace"]
+        self.assertEqual(measured["selected_gpu_option_index"], 0)
+        self.assertEqual(measured["selected_gpu_options"], options)
+        self.assertEqual(result["measured_trace"], {"replay_ns_best": 11})
+
+    def test_gpu_combined_rejects_stale_or_invalid_winners(self):
+        sweep = {
+            "candidates": [
+                {"available": False, "replay_ns_best": 1},
+                {"mismatch_count": 1, "replay_ns_best": 2},
+                {"candidate_index": 0, "replay_ns_best": 3},
+                {"replay_ns_best": 4},
+            ],
+        }
+        result = {
+            "static_trace": {},
+            "option_sweep": sweep,
+            "measured_trace": {"replay_ns_best": 11},
+        }
+        for index in (None, -1, 0, 1, 2, 4, True, "3"):
+            with self.subTest(index=index):
+                sweep["selected_candidate_index"] = index
+                reports = bench._gpu_benchmark_reports({"gpu_region_analysis": {}}, lambda: result)
+                measured = reports["rrtl_gpu_measured_trace"]
+                self.assertFalse(measured["available"])
+                self.assertNotIn("selected_gpu_options", measured)
 
     def test_load_runtime_profile_validates_schema_and_selection(self):
         with tempfile.TemporaryDirectory() as tmpdir:
