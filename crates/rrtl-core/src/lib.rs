@@ -5836,13 +5836,10 @@ fn signed_value(value: u128, width: Width) -> i128 {
     if width >= 128 {
         return value as i128;
     }
-    let sign_bit = 1u128 << (width - 1);
-    let value = value & mask(width);
-    if value & sign_bit == 0 {
-        value as i128
-    } else {
-        (value as i128) - (1i128 << width)
-    }
+    // Fill high bits directly. Subtracting 2^width as an i128 overflows
+    // for a negative 127-bit operand in debug builds.
+    let shift = 128 - width;
+    ((value << shift) as i128) >> shift
 }
 
 #[derive(Clone, Debug)]
@@ -5873,6 +5870,45 @@ fn module_has_inout(module: &Module) -> bool {
 struct InstanceState<'a> {
     instance: &'a Instance,
     sim: Box<Simulator<'a>>,
+}
+
+/// Only directly connected input ports carry an explicit edge into a child.
+/// Combinational assertions are sampled separately, outside a clock tick.
+enum Sample {
+    Combinational,
+    AllClocks,
+    Edges(HashSet<Signal>),
+}
+
+impl Sample {
+    fn includes(&self, clock: Option<Signal>) -> bool {
+        match self {
+            Self::Combinational => clock.is_none(),
+            Self::AllClocks => clock.is_some(),
+            Self::Edges(active) => clock.is_some_and(|c| active.contains(&c)),
+        }
+    }
+
+    fn for_child(&self, child: &InstanceState<'_>) -> Self {
+        match self {
+            Self::Combinational => Self::Combinational,
+            Self::AllClocks => Self::AllClocks,
+            Self::Edges(active) => {
+                let mut ports = HashSet::new();
+                for (port, parent) in &child.instance.connections {
+                    if !active.contains(parent) {
+                        continue;
+                    }
+                    if let Some(signal) = child.sim.module.signals.iter().find(|signal| {
+                        signal.name == *port && matches!(signal.kind, SignalKind::Input)
+                    }) {
+                        ports.insert(signal.handle);
+                    }
+                }
+                Self::Edges(ports)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -6034,13 +6070,7 @@ impl<'a> Simulator<'a> {
     }
 
     pub fn tick_checked(&mut self) -> Result<(), ErrorReport> {
-        self.eval_combinational();
-        self.sample_cover_points(true);
-        self.check_clocked_assertions()?;
-        let tick = self.capture_tick();
-        self.apply_tick(tick);
-        self.eval_combinational();
-        Ok(())
+        self.tick_sample(&Sample::AllClocks)
     }
 
     /// Advance one step under an explicit set of clocks that have a rising edge
@@ -6050,15 +6080,16 @@ impl<'a> Simulator<'a> {
     /// step and the slow clock every other step. With every clock listed it is
     /// equivalent to [`Self::tick`] (the single-implicit-clock behaviour).
     ///
-    /// Scope: gates the top module's registers/memory writes. Child-instance
-    /// clock domains are not yet edge-mapped through ports (a follow-up); for a
-    /// flat top module this is exact.
+    /// Rising edges propagate through directly connected child input ports.
+    /// Generated clocks are not inferred from combinational waveforms.
     pub fn tick_clocked(&mut self, active: &[Signal]) -> Result<(), ErrorReport> {
-        let active: std::collections::HashSet<Signal> = active.iter().copied().collect();
+        self.tick_sample(&Sample::Edges(active.iter().copied().collect()))
+    }
+
+    fn tick_sample(&mut self, sample: &Sample) -> Result<(), ErrorReport> {
         self.eval_combinational();
-        self.sample_cover_points(true);
-        self.check_clocked_assertions()?;
-        let tick = self.capture_tick_clocked(&active);
+        self.check_sample(sample)?;
+        let tick = self.capture_tick(sample);
         self.apply_tick(tick);
         self.eval_combinational();
         Ok(())
@@ -6066,14 +6097,7 @@ impl<'a> Simulator<'a> {
 
     pub fn check_assertions(&mut self) -> Result<(), ErrorReport> {
         self.eval_combinational();
-        self.sample_cover_points(false);
-        let mut diagnostics = Vec::new();
-        self.collect_assertion_failures(false, &mut diagnostics);
-        if diagnostics.is_empty() {
-            Ok(())
-        } else {
-            Err(ErrorReport::new(diagnostics))
-        }
+        self.check_sample(&Sample::Combinational)
     }
 
     pub fn cover_hits(&self, name: &str) -> u64 {
@@ -6094,9 +6118,10 @@ impl<'a> Simulator<'a> {
         report
     }
 
-    fn check_clocked_assertions(&mut self) -> Result<(), ErrorReport> {
+    fn check_sample(&mut self, sample: &Sample) -> Result<(), ErrorReport> {
+        self.sample_cover_points(sample);
         let mut diagnostics = Vec::new();
-        self.collect_assertion_failures(true, &mut diagnostics);
+        self.collect_assertion_failures(sample, &mut diagnostics);
         if diagnostics.is_empty() {
             Ok(())
         } else {
@@ -6104,7 +6129,7 @@ impl<'a> Simulator<'a> {
         }
     }
 
-    fn sample_cover_points(&mut self, clocked: bool) {
+    fn sample_cover_points(&mut self, sample: &Sample) {
         self.drive_child_inputs();
         for child in &mut self.children {
             child.sim.eval_combinational();
@@ -6112,7 +6137,7 @@ impl<'a> Simulator<'a> {
 
         let mut hits = Vec::new();
         for cover in &self.module.cover_points {
-            if cover.clock.is_some() != clocked {
+            if !sample.includes(cover.clock) {
                 continue;
             }
             if let Some(enable) = &cover.enable {
@@ -6129,7 +6154,7 @@ impl<'a> Simulator<'a> {
         }
 
         for child in &mut self.children {
-            child.sim.sample_cover_points(clocked);
+            child.sim.sample_cover_points(&sample.for_child(child));
         }
     }
 
@@ -6144,52 +6169,7 @@ impl<'a> Simulator<'a> {
         }
     }
 
-    fn capture_tick(&mut self) -> TickState {
-        self.drive_child_inputs();
-        for child in &mut self.children {
-            child.sim.eval_combinational();
-        }
-
-        let mut tick = TickState::default();
-        for signal in &self.module.signals {
-            let SignalKind::Reg { reset, next, .. } = &signal.kind else {
-                continue;
-            };
-            let value = if let Some(reset) = reset {
-                if self.reset_asserted(reset) {
-                    encode_value(reset.value, signal.ty)
-                } else {
-                    self.eval_expr(next.as_ref().expect("validated next"))
-                }
-            } else {
-                self.eval_expr(next.as_ref().expect("validated next"))
-            };
-            tick.values
-                .push((signal.handle, value & mask(signal.width)));
-        }
-
-        for write in &self.module.memory_writes {
-            if self.eval_expr(&write.enable) != 0 {
-                let Some(mem) = self.module.signal(write.mem) else {
-                    continue;
-                };
-                let addr = self.eval_expr(&write.addr) as usize;
-                let data = self.eval_expr(&write.data) & mask(mem.width);
-                tick.memories.push((write.mem, addr, data));
-            }
-        }
-
-        for child in &mut self.children {
-            tick.children.push(child.sim.capture_tick());
-        }
-
-        tick
-    }
-
-    /// Like [`Self::capture_tick`] but captures only registers and memory writes
-    /// whose clock is in `active` (a rising edge this step). Inactive-clock
-    /// registers are omitted from the tick, so `apply_tick` leaves them holding.
-    fn capture_tick_clocked(&mut self, active: &std::collections::HashSet<Signal>) -> TickState {
+    fn capture_tick(&mut self, sample: &Sample) -> TickState {
         self.drive_child_inputs();
         for child in &mut self.children {
             child.sim.eval_combinational();
@@ -6202,10 +6182,8 @@ impl<'a> Simulator<'a> {
             };
             // Unclocked registers (no explicit clock) always advance; clocked
             // ones only on a rising edge of their clock this step.
-            if let Some(clock) = clock {
-                if !active.contains(clock) {
-                    continue;
-                }
+            if clock.is_some() && !sample.includes(*clock) {
+                continue;
             }
             let value = if let Some(reset) = reset {
                 if self.reset_asserted(reset) {
@@ -6220,36 +6198,36 @@ impl<'a> Simulator<'a> {
         }
 
         for write in &self.module.memory_writes {
-            if !active.contains(&write.clock) {
+            if !sample.includes(Some(write.clock)) {
                 continue;
             }
             if self.eval_expr(&write.enable) != 0 {
                 let Some(mem) = self.module.signal(write.mem) else {
                     continue;
                 };
-                let addr = self.eval_expr(&write.addr) as usize;
+                let Ok(addr) = usize::try_from(self.eval_expr(&write.addr)) else {
+                    continue;
+                };
                 let data = self.eval_expr(&write.data) & mask(mem.width);
                 tick.memories.push((write.mem, addr, data));
             }
         }
 
-        // Flat scope: children advance fully (their clocks are not yet mapped
-        // through instance ports).
         for child in &mut self.children {
-            tick.children.push(child.sim.capture_tick());
+            tick.children.push(child.sim.capture_tick(&sample.for_child(child)));
         }
 
         tick
     }
 
-    fn collect_assertion_failures(&mut self, clocked: bool, diagnostics: &mut Vec<Diagnostic>) {
+    fn collect_assertion_failures(&mut self, sample: &Sample, diagnostics: &mut Vec<Diagnostic>) {
         self.drive_child_inputs();
         for child in &mut self.children {
             child.sim.eval_combinational();
         }
 
         for assertion in &self.module.assertions {
-            if assertion.clock.is_some() != clocked {
+            if !sample.includes(assertion.clock) {
                 continue;
             }
             if let Some(enable) = &assertion.enable {
@@ -6263,7 +6241,7 @@ impl<'a> Simulator<'a> {
         }
 
         for child in &mut self.children {
-            child.sim.collect_assertion_failures(clocked, diagnostics);
+            child.sim.collect_assertion_failures(&sample.for_child(child), diagnostics);
         }
     }
 
@@ -6399,27 +6377,51 @@ impl<'a> Simulator<'a> {
     }
 
     fn eval_expr(&self, expr: &Expr) -> u128 {
-        match expr {
-            Expr::Lit { value, ty } => encode_value(*value, *ty),
-            Expr::Signal(signal) => self.get(*signal),
-            Expr::Not(inner) => !self.eval_expr(inner),
-            Expr::And(lhs, rhs) => self.eval_expr(lhs) & self.eval_expr(rhs),
-            Expr::Or(lhs, rhs) => self.eval_expr(lhs) | self.eval_expr(rhs),
-            Expr::Xor(lhs, rhs) => self.eval_expr(lhs) ^ self.eval_expr(rhs),
-            Expr::Add(lhs, rhs) => self.eval_expr(lhs).wrapping_add(self.eval_expr(rhs)),
-            Expr::Sub(lhs, rhs) => self.eval_expr(lhs).wrapping_sub(self.eval_expr(rhs)),
-            Expr::Mul(lhs, rhs) => self.eval_expr(lhs).wrapping_mul(self.eval_expr(rhs)),
-            Expr::Eq(lhs, rhs) => u128::from(self.eval_expr(lhs) == self.eval_expr(rhs)),
-            Expr::Ne(lhs, rhs) => u128::from(self.eval_expr(lhs) != self.eval_expr(rhs)),
-            Expr::Lt(lhs, rhs) => {
-                let lhs_ty = expr_type_no_diag(self.module, lhs).unwrap_or(uint(128));
-                if lhs_ty.is_signed() {
-                    u128::from(
-                        signed_value(self.eval_expr(lhs), lhs_ty.width)
-                            < signed_value(self.eval_expr(rhs), lhs_ty.width),
-                    )
-                } else {
-                    u128::from(self.eval_expr(lhs) < self.eval_expr(rhs))
+        self.eval_typed(expr).0
+    }
+
+    /// Return the (already width-limited) bit pattern and its validated IR type.
+    /// Keeping the type during evaluation avoids re-walking subtrees for widths.
+    fn eval_typed(&self, expr: &Expr) -> (u128, BitType) {
+        let (value, ty) = match expr {
+            Expr::Lit { value, ty } => (*value as u128, *ty),
+            Expr::Signal(signal) => {
+                let info = self.module.signal(*signal).expect("validated signal");
+                return (self.get(*signal), info.ty);
+            }
+            Expr::Not(inner) => {
+                let (value, ty) = self.eval_typed(inner);
+                (!value, ty)
+            }
+            Expr::And(lhs, rhs)
+            | Expr::Or(lhs, rhs)
+            | Expr::Xor(lhs, rhs)
+            | Expr::Add(lhs, rhs)
+            | Expr::Sub(lhs, rhs)
+            | Expr::Mul(lhs, rhs)
+            | Expr::Eq(lhs, rhs)
+            | Expr::Ne(lhs, rhs)
+            | Expr::Lt(lhs, rhs) => {
+                let (a, ty) = self.eval_typed(lhs);
+                let b = self.eval_expr(rhs);
+                match expr {
+                    Expr::And(..) => (a & b, ty),
+                    Expr::Or(..) => (a | b, ty),
+                    Expr::Xor(..) => (a ^ b, ty),
+                    Expr::Add(..) => (a.wrapping_add(b), ty),
+                    Expr::Sub(..) => (a.wrapping_sub(b), ty),
+                    Expr::Mul(..) => (a.wrapping_mul(b), ty),
+                    Expr::Eq(..) => (u128::from(a == b), uint(1)),
+                    Expr::Ne(..) => (u128::from(a != b), uint(1)),
+                    Expr::Lt(..) => {
+                        let less = if ty.is_signed() {
+                            signed_value(a, ty.width) < signed_value(b, ty.width)
+                        } else {
+                            a < b
+                        };
+                        (u128::from(less), uint(1))
+                    }
+                    _ => unreachable!(),
                 }
             }
             Expr::Mux {
@@ -6427,45 +6429,49 @@ impl<'a> Simulator<'a> {
                 then_expr,
                 else_expr,
             } => {
-                if self.eval_expr(cond) != 0 {
-                    self.eval_expr(then_expr)
+                return self.eval_typed(if self.eval_expr(cond) != 0 {
+                    then_expr
                 } else {
-                    self.eval_expr(else_expr)
-                }
+                    else_expr
+                });
             }
-            Expr::Slice { expr, lsb, width } => (self.eval_expr(expr) >> *lsb) & mask(*width),
-            Expr::Zext { expr, width } | Expr::Trunc { expr, width } => {
-                self.eval_expr(expr) & mask(*width)
+            Expr::Slice { expr, lsb, width } => (
+                self.eval_expr(expr).checked_shr(*lsb).unwrap_or(0),
+                uint(*width),
+            ),
+            Expr::Zext { expr, width } => (self.eval_expr(expr), uint(*width)),
+            Expr::Trunc { expr, width } => {
+                let (value, inner) = self.eval_typed(expr);
+                (value, BitType::new(*width, inner.signedness))
             }
             Expr::Sext { expr, width } => {
-                let inner_ty = expr_type_no_diag(self.module, expr).unwrap_or(uint(*width));
-                encode_value(
-                    signed_value(self.eval_expr(expr), inner_ty.width),
-                    sint(*width),
-                )
+                let (value, inner) = self.eval_typed(expr);
+                (signed_value(value, inner.width) as u128, sint(*width))
             }
-            Expr::Cast {
-                expr,
-                signedness: _,
-            } => self.eval_expr(expr),
+            Expr::Cast { expr, signedness } => {
+                let (value, inner) = self.eval_typed(expr);
+                (value, BitType::new(inner.width, *signedness))
+            }
             Expr::Concat(parts) => {
-                let mut value = 0;
-                let mut shift = 0;
-                for part in parts.iter().rev() {
-                    let width = expr_width_no_diag(self.module, part).unwrap_or(0);
-                    value |= self.eval_expr(part) << shift;
-                    shift += width;
+                let mut value = 0u128;
+                let mut width = 0;
+                for part in parts {
+                    let (bits, ty) = self.eval_typed(part);
+                    value = value.checked_shl(ty.width).unwrap_or(0) | bits;
+                    width += ty.width;
                 }
-                value
+                (value, uint(width))
             }
             Expr::MemRead { mem, addr } => {
-                let addr = self.eval_expr(addr) as usize;
-                self.memories
-                    .get(mem)
-                    .and_then(|memory| memory.get(addr).copied())
-                    .unwrap_or(0)
+                let info = self.module.signal(*mem).expect("validated memory");
+                let value = usize::try_from(self.eval_expr(addr))
+                    .ok()
+                    .and_then(|addr| self.peek_mem(*mem, addr))
+                    .unwrap_or(0);
+                (value, info.ty)
             }
-        }
+        };
+        (value & mask(ty.width), ty)
     }
 }
 
@@ -6799,16 +6805,6 @@ fn vcd_value(value: u128, width: Width, id: &str) -> String {
     } else {
         format!("b{:0width$b} {id}\n", value, width = width as usize)
     }
-}
-
-fn expr_width_no_diag(module: &Module, expr: &Expr) -> Option<Width> {
-    let mut diagnostics = Vec::new();
-    expr_width(module, expr, &mut diagnostics)
-}
-
-fn expr_type_no_diag(module: &Module, expr: &Expr) -> Option<BitType> {
-    let mut diagnostics = Vec::new();
-    expr_type(module, expr, &mut diagnostics)
 }
 
 #[cfg(test)]
