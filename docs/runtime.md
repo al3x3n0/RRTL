@@ -324,8 +324,8 @@ let mut file = std::fs::File::create("runtime-telemetry.json").unwrap();
 telemetry.write_json(&mut file).unwrap();
 ```
 
-Callers can benchmark explicit topology candidates and select the fastest
-runtime configuration without mutating an existing simulation:
+Compare candidates with the same total number of lanes. Each topology below
+runs 69,632 independent instances without changing an existing simulation.
 
 ```rust
 use rrtl::runtime::{
@@ -348,7 +348,7 @@ let report = recommend_runtime_topology(
     vec![
         RuntimeAutotuneCandidate {
             name: "serial-cpu".to_string(),
-            topology: RuntimeTopology::local_cpu(4096),
+            topology: RuntimeTopology::local_cpu(69632),
             options: DistributedRuntimeOptions::default(),
         },
         RuntimeAutotuneCandidate {

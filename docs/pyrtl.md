@@ -10,7 +10,7 @@ normal PyRTL `Block`, export it with the Python helper, then import or emit it
 with the Rust CLI:
 
 ```sh
-PYTHONPATH=python python -m rrtl_pyrtl my_design:build --top-name MyTop --out /tmp/mytop.pyrtl.json
+PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python -m rrtl_pyrtl my_design:build --top-name MyTop --out /tmp/mytop.pyrtl.json
 cargo run -p rrtl-pyrtl --bin pyrtl2rrtl -- check /tmp/mytop.pyrtl.json
 cargo run -p rrtl-pyrtl --bin pyrtl2rrtl -- sv /tmp/mytop.pyrtl.json
 cargo run -p rrtl-pyrtl --bin pyrtl2rrtl -- compare /tmp/mytop.pyrtl.json /tmp/mytop.trace.json
@@ -20,6 +20,10 @@ The bridge targets PyRTL's normalized `LogicNet` block representation rather
 than Python source. PyRTL's implicit sequential domain is imported as an
 explicit 1-bit `clk` input by default, with register reset values and ROM
 contents preserved as simulation/SystemVerilog initial values.
+The exporter reads each ROM entry using PyRTL's address lookup and width
+rules. Callable ROMs are evaluated at export time, so use deterministic
+functions. For padded lists and mappings the missing addresses remain zero.
+All 128 bits of a ROM word survive the signed v1 initializer field.
 The Python helper also exposes `simulate_trace(input_vectors)` for creating
 trace JSON that the `compare` command replays against the imported RRTL design.
 
@@ -46,7 +50,7 @@ sources to `PYTHONPATH`, and validate the manifest before running the full
 bridge:
 
 ```sh
-PYTHONPATH=python:/path/to/private/sources \
+PYTHONPATH="python:/path/to/private/sources${PYTHONPATH:+:$PYTHONPATH}" \
   python -m rrtl_pyrtl.corpus --validate-only /path/to/corpus.json
 ```
 
@@ -56,7 +60,7 @@ executing private modules, then writes both a draft JSON manifest and a Markdown
 candidate report:
 
 ```sh
-PYTHONPATH=python python -m rrtl_pyrtl.discover /path/to/private/sources \
+PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python -m rrtl_pyrtl.discover /path/to/private/sources \
   --package-root /path/to/private/sources \
   --out target/rrtl-pyrtl-corpus/discovered.json \
   --report target/rrtl-pyrtl-corpus/discovered.md
@@ -69,7 +73,7 @@ To generate discovery artifacts and run manifest validation in one safe step,
 use the prepare wrapper. It still does not execute PyRTL builders:
 
 ```sh
-PYTHONPATH=python:/path/to/private/sources \
+PYTHONPATH="python:/path/to/private/sources${PYTHONPATH:+:$PYTHONPATH}" \
   python -m rrtl_pyrtl.prepare_corpus /path/to/private/sources \
   --package-root /path/to/private/sources \
   --out-dir target/rrtl-pyrtl-corpus/private
@@ -86,7 +90,7 @@ command. Target import or compare failures are reported in the artifacts but do
 not make the gate exit nonzero; manifest/tooling failures still do.
 
 ```sh
-PYTHONPATH=python \
+PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" \
   python -m rrtl_pyrtl.gate /path/to/private/sources \
   --package-root /path/to/private/sources \
   --out-dir target/rrtl-pyrtl-corpus/private-gate
@@ -97,7 +101,7 @@ The gate writes `gate.json`, `gate.md`, `summary.json`, `summary.md`,
 to skip discovery and run against a reviewed manifest.
 
 ```sh
-PYTHONPATH=python python -m rrtl_pyrtl.corpus corpus.json \
+PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python -m rrtl_pyrtl.corpus corpus.json \
   --emit-sv \
   --emit-json \
   --summary-json target/rrtl-pyrtl-corpus/summary.json \
@@ -116,7 +120,7 @@ shape without invoking design builders.
 A checked-in smoke corpus is available for validating the toolchain itself:
 
 ```sh
-PYTHONPATH=python python -m rrtl_pyrtl.corpus \
+PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python -m rrtl_pyrtl.corpus \
   python/rrtl_pyrtl/corpus_smoke.json \
   --emit-sv \
   --emit-json \
@@ -138,7 +142,7 @@ scalar, packed, single-lane machine, and backend-selected trace replay for
 bit-exactness, and writes timing artifacts:
 
 ```sh
-PYTHONPATH=python python -m rrtl_pyrtl.bench \
+PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python -m rrtl_pyrtl.bench \
   --out-dir target/rrtl-pyrtl-bench/smoke \
   --rows 2 \
   --cols 2 \
@@ -150,7 +154,7 @@ PYTHONPATH=python python -m rrtl_pyrtl.bench \
 For an XNN-like single-lane baseline, use a larger array and longer stream:
 
 ```sh
-PYTHONPATH=python python -m rrtl_pyrtl.bench \
+PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python -m rrtl_pyrtl.bench \
   --out-dir target/rrtl-pyrtl-bench/xnn-r1 \
   --rows 8 \
   --cols 8 \
@@ -160,15 +164,13 @@ PYTHONPATH=python python -m rrtl_pyrtl.bench \
 ```
 
 The benchmark writes `bench.json`, `bench.md`, the exported PyRTL JSON, and the
-trace JSON. Timing is report-only for now; correctness mismatches fail. The
-single-lane machine row is a scalar CPU baseline and correctness oracle. The
-backend-selected report exposes the shared scalar, packed CPU, SIMD CPU, and JIT
-CPU backend surface; SIMD currently shares the packed CPU execution path while
-the dedicated SIMD kernels are filled in, and JIT reports unavailable until
-Cranelift codegen is implemented behind the `jit` feature. This is the runtime
-architecture hook for the intended Apple Silicon/NVGPU path, not the final
-performance endpoint. The
-underlying Rust replay timers are also available directly:
+trace JSON. Correctness mismatches fail the run. The single-lane machine row
+is a scalar CPU baseline. Both the benchmark and corpus runner inspect
+`plan-backends` before requesting a GPU option sweep. A CLI that advertises
+`gpu_region_analysis` supports `bench-gpu-combined`. A CPU-only plan skips
+that command. Unavailable or incorrect GPU runs have no speedup entry.
+
+The underlying Rust replay timers are also available directly:
 
 ```sh
 cargo run -p rrtl-pyrtl --bin pyrtl2rrtl -- bench-trace \
@@ -193,8 +195,13 @@ cargo run -p rrtl-pyrtl --bin pyrtl2rrtl -- bench-single-trace \
 cargo run -p rrtl-pyrtl --bin pyrtl2rrtl -- bench-backends \
   target/rrtl-pyrtl-bench/smoke/systolic_mac.pyrtl.json \
   target/rrtl-pyrtl-bench/smoke/systolic_mac.trace.json \
-  --backend scalar,packed-cpu,simd-cpu,jit-cpu \
+  --backend scalar,packed-cpu,simd-cpu \
   --repeat 5 \
   --warmup 1 \
   --lanes 4
 ```
+
+Trace replay supports `scalar`, `packed-cpu` and `simd-cpu`. Profiles and
+command lines that specify the retired `jit-cpu` or `jit` placeholder are
+rejected. For native simulation, enable `rrtl-sim-ir/jit` and use its Rust
+`jit` module.

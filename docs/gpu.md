@@ -1,14 +1,56 @@
-# Experimental GPU Batch Simulation
+# GPU batch simulation
 
-See [`simulation.md`](simulation.md) for where the GPU path fits among the
-simulation backends.
+`rrtl-gpu-sim` can run many independent lanes of one design using a fixed
+`wgpu` compute kernel. `InterpProgram::encode_design` converts a packed program
+to instruction and effect records. `InterpRunner` runs those records on the
+CPU. `InterpGpuSimulator` uploads them to a device. For the other engines see
+[simulation.md](simulation.md).
 
+## Checking the same design on CPU and GPU
 
-`rrtl-gpu-sim` is a research crate for running many independent lanes of the
-same design on a GPU through `wgpu`. It consumes the `rrtl-sim-ir` packed
-simulation IR, which flattens hierarchy, lays out scalar state as `u32` limbs,
-and schedules combinational and tick work into packet streams before shader
-generation:
+Given a compiled `Counter` with a one-bit enable `en` and a 32-bit output
+`count`, get each signal's **word offset** from the packed layout.
+
+```rust
+use rrtl_gpu_sim::interp::{InterpGpuSimulator, InterpProgram, InterpRunner};
+use rrtl_sim_ir::lower_to_packed_program;
+
+let program = lower_to_packed_program(&compiled, "Counter").unwrap();
+let offset = |s| program.signals[program.signal_index(s).unwrap()].layout.offset;
+let encoded = InterpProgram::encode_design(&program).unwrap();
+let gpu = InterpGpuSimulator::new(&encoded, 2).unwrap();
+let mut cpu = InterpRunner::new(encoded, 2);
+cpu.set_signal(offset(en), &[1, 0]);
+gpu.set_signal(offset(en), &[1, 0]);
+cpu.tick_many(4);
+gpu.tick_many(4);
+assert_eq!(cpu.get_signal(offset(count)), gpu.get_signal(offset(count)));
+```
+
+The constructors initialize each lane and evaluate combinational outputs.
+`gpu.reset()` restores the design's initial values. `set_signal` writes one
+32-bit limb for each provided lane in order. A shorter slice changes just
+the first lanes. A slice longer than the lane count is rejected before any
+write. Use `cpu.eval_combinational()` or `gpu.tick_many(0)` to settle a
+drive without advancing a clock. Split long device runs into smaller calls
+and synchronize between them to avoid the GPU watchdog.
+
+Run CPU checks without an adapter using the following commands.
+
+```sh
+cargo test --locked -p rrtl-gpu-sim --lib interp::tests
+cargo test --locked -p rrtl-gpu-sim --test sv_bringup
+```
+
+With an adapter, run `cargo run --release -p rrtl-gpu-sim --example gpu_interp_check`.
+Confirm that the example selected a device. Some tests return early when
+no adapter is available.
+
+## Per-design WGSL
+
+`GpuBatchSimulator` generates WGSL for a specific design. The shader can
+grow rapidly with signal count. Check that the design fits before using
+this path for larger runs.
 
 ```rust
 use rrtl_gpu_sim::GpuBatchSimulator;
@@ -22,7 +64,7 @@ let counts = gpu.get_signal(count).unwrap();
 Signals wider than 32 bits use explicit limb APIs:
 
 ```rust
-gpu.set_input_limbs(wide_in, &[vec![0xffff_fffe, 0xff]; 1024]).unwrap();
+gpu.set_input_limbs(wide_in, &vec![vec![0xffff_fffe, 0xff]; 1024]).unwrap();
 let wide_values = gpu.get_signal_limbs(wide_out).unwrap();
 ```
 

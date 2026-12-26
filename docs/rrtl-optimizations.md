@@ -6,6 +6,21 @@
 > *honest limitations*. Numbers are best-of-N wall-clock with warm-up and cooldown;
 > "Mlc/s" = million lane-cycles per second (lanes × steps / seconds).
 
+## Correction to behavioral CRC32 results
+
+The importer at `886254c` mishandled blocking assignments in clocked loops.
+After reset, `bench/sv/crc32.sv` produced `0xfb3ee249` for a zero byte.
+Verilator and the byte recurrence both give `0x4e08bfb4`. Matching two
+engines that used the same import could not detect the error. Treat earlier
+timings, ratios and matrix dimensions derived from **behavioral** CRC32 as
+unverified until rerun on a validated import. The historical numbers below
+are retained to identify affected experiments. The Yosys gate netlist
+uses a separate importer.
+
+Reproduce the check with `cargo test --locked -p rrtl-sv-frontend --test
+procedural` and `cargo test --locked -p rrtl-sv-frontend --test
+verilator_sizing -- --ignored`.
+
 ## Abstract (draft)
 
 Verilator compiles one RTL design into a large oblivious 2-state C++ program that
@@ -21,7 +36,7 @@ GPU interpreter sustains ~20–25× the CPU-SIMD lane throughput while remaining
 bit-exact, and sidesteps the shader-compile wall entirely. Where peak throughput
 matters more than iteration speed, we additionally emit a **compiled per-design GPU
 kernel** (OpenCL/CUDA, the GPU analogue of an AOT backend) that runs bit-exact on a
-real Apple M3 GPU at **~93× a single fast CPU core** in batch, and we show that
+real Apple M3 GPU, and we show that
 GF(2)-linear cones (CRC/FEC/crypto) reduce to a **1-bit matrix product** that maps
 directly onto tensor-core BMMA — offloadable selectively, per register cone, within
 a mixed design. The same linear structure also admits a **temporal leap**: the
@@ -316,9 +331,10 @@ half-product loop), is a *single* value-buffer write; the shift/concat/truncate/
 expansion is several ops, each round-tripping the value buffer. Trading internal compute
 for instruction count is a *loss* when bandwidth, not compute, is the binding constraint.
 
-This negative result is itself the signpost: the productive levers must **reduce value
-traffic**, not trade compute for op count. Strength reduction is therefore kept available
-but off by the default pipeline.
+RRTL now keeps the multiply as one operation. The packed strength reduction
+pass and its policy switch were removed. The measurements above are historical.
+The original comparison is in `rrtl-gpu-sim/examples/strength_check.rs` at
+revision `886254c`.
 
 ### 4b.3 Superoperator fusion: removing value traffic wins
 
@@ -500,9 +516,15 @@ the theoretical minimum (every single-use intermediate fused) is **−75%**. The
 it is revealing: the fusible intermediates feed **Mux (1582)**, Concat, Slice, Zext — and the menu is
 arithmetic/gate-tuned, with no mux or width-op fusion. A *control* core is mux/width-dominated.
 
-So we built the general mechanism: a **generic register-based macro-op**. The encoder greedily groups
+The generic macro interpreter was retired. A chain of 259 operations
+overflowed its 256 registers, the wide GPU kernel lacked the opcode, and
+the sole reported GPU gain used the unverified CRC32 import. Fixed
+arithmetic and gate fusions remain available. The following measurements
+describe the original experiment at `886254c`.
+
+We built a **generic register-based macro-op**. The encoder greedily groups
 maximal single-use simple-op cones into one `OP_MACRO` (the sub-DAG in `aux`); the interpreter
-evaluates each in a local register file, writing only the root. It is bit-exact and removes **52% of
+evaluates each in a local register file, writing only the root. The initial experiment removed **52% of
 picorv32's records** — but it is **throughput-neutral**. On the CPU interpreter (0.8–0.9×) the value
 buffer is RAM and so is the register file, so fusion does not reduce work, it regroups it and adds
 per-sub-op framing. On the GPU it is worse than the record count predicts (crc32 1.28×, cpu 0.99×) for
@@ -518,8 +540,8 @@ at all — on the **compiled** backends (the Cranelift JIT, the AOT, and the per
 §4i), single-use intermediates are register-allocated by the compiler *for free*, exactly as the
 single-instance arc found clang subsumes value-level rewrites. So fusion is a property to *delegate to
 the codegen backend*, not to re-implement in a data-oblivious interpreter. (Drivers:
-`examples/superopt_probe.rs`, `fused_superop_probe.rs`, `toposched_probe.rs`; the macro-op in
-`interp.rs::fuse_macros` + `fused_macro_check.rs`.)
+`examples/superopt_probe.rs`, `fused_superop_probe.rs`, `toposched_probe.rs`; the retired macro-op and
+`fused_macro_check.rs` are available at `886254c`.)
 
 ## 4c. Instance-level data parallelism
 
@@ -899,15 +921,13 @@ Cranelift vectorizes but does not match clang's loop-unrolling/scheduling.
 
 **Against Verilator.** On the *identical* gate netlist, Verilator 5.030 runs **19.7 M-cycles/s**
 single-instance. Measured in the same unit (instance-cycles/s), the bit-parallel AOT does **~1900
-M — ≈96× a single Verilator instance, on one core**. Verilator has no batch axis (N instances = N
-processes), so even against its 8-process batch (~158 M) the single-core bit-parallel AOT is ~12×
-ahead. And the groups are fully independent (no shared state, no per-cycle sync), so a rayon
-**multicore** `tick_many_parallel` splits the group-major state across cores for near-linear
-scaling: **5.0× on an 8-core M3** (bit-exact), i.e. **~186× a single Verilator instance** (and ~23×
-its 8-process batch) on gate-level batch. The honest boundary is the same as everywhere in this
-work: this is the *batch* regime (independent instances — fuzzing, Monte-Carlo, fault simulation);
-for *single-instance latency* Verilator wins, because using a 128-lane engine for one instance
-wastes 127/128 of it. (Drivers: `examples/bitparallel_probe.rs` sizing, `bitparallel_bench.rs` the
+M — ≈96× a single Verilator instance, on one core**. A separate, bit-exact
+`tick_many_parallel` run on an 8-core M3 reported ~186× a single Verilator
+instance and 5.0× scaling over that run's serial configuration. Those two
+ratios imply a serial rate of about 733 M lane-cycles/s in the scaling run.
+The 1,900 M figure above cannot be used as its serial baseline. The original
+run settings are insufficient to reconcile the difference. All of these
+ratios compare aggregate throughput across independent instances. (Drivers: `examples/bitparallel_probe.rs` sizing, `bitparallel_bench.rs` the
 5-way throughput + multicore + bit-exactness comparison; `bench/sv/gate/` the Verilator harness.)
 
 *An interpreter engineering note.* The bit-parallel *interpreter* is the engine the fault-sim (§4g.15) and
@@ -1380,8 +1400,8 @@ synchronization is a hard floor: two barriers per simulated cycle, across the M3
 near **~30 kcycle/s regardless of how much work each partition does**. Serial, by contrast, runs as fast as
 the work allows (multi-Mcycle/s on small designs). So the measured speedup *grows* with design size as serial
 slows toward the barrier rate — 0.01× → 0.18× across 193→3073 registers here, and ~0.67× at ~4600 registers
-in a longer run — and only **crosses 1× on a design large enough that serial itself drops below ~30 kcycle/s
-(~16 k+ registers)**. Three barrier implementations bracket the cost: rayon `par_iter` re-forks every cycle
+in a longer run — with a **projected** crossover when serial drops below ~30 kcycle/s
+(~16 k+ registers). Three barrier implementations bracket the cost: rayon `par_iter` re-forks every cycle
 (worst, ~hundreds of µs); a `std::sync::Barrier` (futex) is the ~30 µs floor above; a sense-reversing **spin**
 barrier would be ~100 ns but *deadlocks under oversubscription* — with 8 busy spinners on 8 P+E cores plus
 system threads, a descheduled spinner stalls everyone, so it never completes.
@@ -1774,10 +1794,9 @@ and emits one kernel where **one GPU thread = one lane**, state laid out lane-ma
 (`st[slot*nl + lane]`, so consecutive threads touch consecutive addresses = coalesced),
 performing an eager tick (async-reset → settle → capture-to-next-temps → commit →
 post-settle) per cycle. Value-ids are emitted as plain locals prefixed per stream
-(`a/c/n/m/A/C`) so all streams share one C scope without collision. The OpenCL kernel
-**compiles and runs bit-exact on a real Apple M3 GPU** (1024 lanes, crc32 → `0xf7c3094b`,
-identical to the in-process gate reference); the CUDA kernel emits valid source for an
-NVIDIA CI path (no NVIDIA on the dev machine).
+(`a/c/n/m/A/C`) so all streams share one C scope without collision. An earlier M3 run of the OpenCL
+kernel on 1024 lanes and the in-process interpreter both returned `0xf7c3094b`.
+Both used the same incorrect CRC import (§4i.3). The CUDA source is untested here.
 
 **Memory without a new buffer.** A naïve port would add a second GPU buffer for register
 files / RAMs. But in the lane-major layout a memory *entry* is just another *slot at a
@@ -1802,8 +1821,8 @@ The payoff on a GPU is that `out = M·in ⊕ c` is a **1-bit matrix product**, a
 — is *precisely the primitive a tensor-core BMMA unit executes in bulk*
 (`wmma::bmma_sync`, Ampere+). `emit_kernel_linear` emits a register update as exactly
 this: pack the cone's leaves into an input word, then one `popcount(row_i & in) & 1` per
-output bit. The crc32 register cone extracts as a `M[32×32] ⊕ const`; the emitted BMMA
-kernel runs on the M3 **bit-exact** against the gate-tree kernel (both `0xf7c3094b`).
+output bit. The corrected CRC32 register cone uses a 32×40 matrix. Its inputs
+are all 32 prior state bits and the eight bits of the incoming byte.
 
 ### 4i.2 Selective per-cone offload in a mixed design
 
@@ -1819,25 +1838,30 @@ the hybrid kernel matches the full gate-tree kernel **bit-exact** across all thr
 on the M3. A mixed SoC can thus run its linear blocks on tensor cores and the rest on SIMT
 lanes within a single compiled kernel.
 
-### 4i.3 Throughput, and an honest crossover
+### 4i.3 Historical CRC32 throughput (unverified)
+
+At `886254c` the importer applied one bit update per byte. From a reset state
+of `0xffffffff`, a zero byte produced `0xfb3ee249`. The Verilog specifies eight
+updates, yielding `0x4e08bfb4`. The corrected recurrence gives `0x53535102` for
+200 copies of `0xab` after reset. The old 32×32 result and timings below do
+not establish device performance on the corrected design. Re-run
+`gpu_throughput --check` on an OpenCL device to validate both kernels before timing.
 
 Batch throughput on the M3 (crc32, 2000 cycles/launch, NDRange→finish timed after warm-up),
 in aggregate **lane·cycles/s**, against one fast CPU core (a hand-tuned native byte-parallel
 crc32 at **118.8 M-cycles/s** — a strong baseline, not a slow interpreter):
 
-| lanes | gate-tree | BMMA/linear | vs 1 CPU core |
+| lanes | gate-tree | BMMA/linear | BMMA/linear vs 1 CPU core |
 |---|---|---|---|
 | 16,384 | 4,182 M | 2,869 M | 24× |
 | 65,536 | 4,719 M | 7,277 M | 61× |
 | 262,144 | 19,315 M | 11,035 M | **93×** |
 | 1,048,576 | 17,129 M | 11,067 M | **93×** |
 
-The gate kernel saturates ~262k lanes at ~17–19 G-lane-cycles/s — **~93× a single fast CPU
-core**, the concrete batch moat for regression / fuzzing / design-space fleets (matching it
-would take ~90 such cores).
-
-The second column carries the more useful lesson. **The BMMA form is *slower* than the gate
-tree here** (11 G vs 17–19 G). On the M3, OpenCL exposes no tensor cores, so `M·in` runs as
+At the two largest batch sizes, dividing the linear kernel's 11,035 and
+11,067 M-lane-cycles/s by the single-core 118.8 M-cycles/s gives ~93×.
+The gate kernel reaches 17–19 G-lane-cycles/s there. The linear kernel leads
+at 65,536 lanes. On the M3, OpenCL exposes no tensor cores, so `M·in` runs as
 32 `popcount`s per register per cycle — *more* ALU work than crc32's *sparse* XOR tree, which
 is a handful of cheap gates. The matrix form therefore wins only where one of two things
 holds: (a) a real tensor core collapses the per-bit popcount loop into a single
@@ -2266,6 +2290,10 @@ GPU tile + small CPU tile) both lose to GPU-only. The honest takeaway: on shared
 SoCs, *add* parallelism only where it adds bandwidth, not just compute. (On discrete-GPU
 / separate-memory systems the balance may differ — untested here.)
 
+Both heterogeneous splitters were retired. Revision `886254c` contains the
+`lane_split_check` and `work_steal_check` experiments. CPU-only scheduling of
+uneven batches (§4g.14) is a separate mechanism.
+
 ## 7. Iteration scalability
 
 Because the GPU path is a **fixed kernel interpreting data**, adding/altering a design
@@ -2329,11 +2357,15 @@ The compiled per-design GPU kernels (§4i) come from examples in `crates/rrtl-si
 
 - `gpu_emit <design> <top>` — emit the OpenCL + CUDA kernels; `bench/sv/check_opencl.c` build-
   validates the OpenCL one on the M3.
-- `opencl_run` / `opencl_run_cpu` — run crc32 / a register-file CPU core on the M3, bit-exact vs
-  an in-process reference / the Cranelift JIT (§4i, memory).
-- `linear_gpu_run` / `hybrid_gpu_run` — the BMMA linear kernel and the mixed-design hybrid
-  selective offload, each bit-exact vs the gate-tree kernel on the M3 (§4i.1–4i.2).
-- `gpu_throughput` — the lane-sweep batch throughput and CPU-core comparison of §4i.3.
+- `opencl_run_cpu` compares a register-file CPU core with the Cranelift JIT.
+- `hybrid_gpu_run` compares the mixed-design hybrid with the gate kernel.
+- `gpu_throughput --check` replaces `opencl_run` and `linear_gpu_run`. It
+  checks both OpenCL kernels against the byte recurrence on all 1,024 lanes.
+  Omit `--check` to run the lane sweep. Each kernel starts from the same
+  input and CRC state, and the final values must match before rates print.
+- `bitslice_aot_bench` now uses the production `LinearAot` compiler alongside
+  `BitSliceAot` and the optional vector JIT. It replaces the separately
+  implemented compiler in `linear_aot_bench`.
 
 The Verilator-gap dissection (§4h.1) uses `crates/rrtl-sim-ir/examples/` (`--features "aot jit"`):
 `aot_specialize_probe` (45.6 % IR cut, runtime-neutral), `aot_settle_probe` (the 1.51× per-cycle
@@ -2386,11 +2418,12 @@ The zero-copy shared-state partitioned JIT (§4g.11) is `crates/rrtl-sim-ir/exam
 (`--features jit`, args = stages, groups): a flat pipeline partitioned by register cones, each cone compiled
 over the global layout with `JitSimulator::compile_db` and run via `tick_db(cur, nxt)` on shared buffers with
 no boundary exchange, bit-exact against the monolithic JIT. `examples/tick_db_check.rs` validates the
-double-buffered tick itself against the single-buffer tick. `examples/parallel_jit.rs` (§4g.12) runs the
-partitions across cores (one persistent thread each, barrier per cycle, `tick_db_raw`/`tick_db_fn_ptr`),
-bit-exact, and reports the per-cycle barrier wall. `examples/batch_jit.rs` (§4g.13) is the bulk-synchronous
+double-buffered tick itself against the single-buffer tick. The per-cycle barrier experiment (§4g.12)
+is available in revision `886254c` as `examples/parallel_jit.rs`. It lost to serial execution on every
+measured size, so the example was retired. The larger crossover was an estimate.
+`examples/batch_jit.rs` (§4g.13) is the bulk-synchronous
 answer — one compiled design, M per-instance state buffers run to completion via `par_iter_mut`
-(`tick_many_fn_ptr`), reporting near-linear core scaling, bit-exact. `examples/worksteal_jit.rs` (§4g.14)
+(`batch_ticker`), reporting near-linear core scaling, bit-exact. `examples/worksteal_jit.rs` (§4g.14)
 adds an adversarial skewed workload and compares static chunking vs an atomic-counter work-stealing schedule;
 `examples/divergent_batch.rs` does the same on genuine data-driven divergence (`bench/sv/workload.sv`, a
 per-instance countdown with chunked early-exit on the counter register).

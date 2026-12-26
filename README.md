@@ -3,62 +3,55 @@
 **A data-parallel RTL simulator in Rust** — plus a typed RTL frontend, a
 SystemVerilog importer/exporter, and a distributed runtime to drive it at scale.
 
-RRTL compiles a design once and runs it through a ladder of simulation backends
-that trade latency for throughput — scalar oracle, SIMD CPU batch, Cranelift
-JIT, AOT C, bit-parallel / bit-sliced batch engines, and GPU — every one
-differentially checked bit-for-bit against the others.
+Import a supported SystemVerilog design or build one in Rust. The scalar
+simulator evaluates the typed design directly. The packed CPU interpreter and
+Cranelift JIT run without compiling a C++ model for each design. The optional
+AOT backend compiles generated C with an external compiler.
 
-## Why RRTL
-
-The differentiator is the **batch axis**: many independent instances of one
-design (fuzzing, Monte-Carlo, design-space exploration, fault simulation).
-Verilator has no batch axis — N instances is N processes — so the lane-parallel
-engines pull far ahead there, while the JIT/AOT keep single-instance latency
-within a small constant of Verilator. All numbers are bit-exact and reproducible
-([methodology](docs/rrtl-optimizations.md)):
-
-- **~96× a Verilator instance/core** (and ~186× on 8 cores) on gate-level
-  *batch* simulation, identical netlist.
-- **~1.7–3.2× Verilator** on single-instance designs via the Cranelift JIT;
-  the AOT C backend narrows the remaining gap to ~2.8× on picorv32.
-- **~93× a CPU core** for large GPU batches on Apple M3.
-- The SystemVerilog frontend lowers, JITs, and correctly executes the full
-  YosysHQ **picorv32** RV32I core.
-
-→ **[docs/simulation.md](docs/simulation.md)** for the backend ladder, the
-performance table, and how to reproduce every figure.
+For fuzzing or verification, one design can run with independent inputs and
+state in many lanes. Each backend supports a different set of operations. See
+[simulation engines and correctness checks](docs/simulation.md) for the
+supported execution paths, regression commands and benchmark methodology.
 
 ## Quick start
 
 ```rust
 use rrtl_core::{lit_u, mux, uint, Design, Simulator};
 
-let mut design = Design::new();
-{
+fn main() {
+    let mut design = Design::new();
     let mut m = design.module("Counter");
     let clk = m.input("clk", uint(1));
     let rst = m.input("rst", uint(1));
     let en = m.input("en", uint(1));
     let out = m.output("out", uint(8));
     let count = m.reg("count", uint(8));
-
     m.clock(count, clk);
     m.reset(count, rst, 0);
     m.next(count, mux(en, count + lit_u(1, 8), count));
     m.assign(out, count);
+
+    let mut sim = Simulator::new(&design, "Counter").unwrap();
+    sim.set(en, 1);
+    sim.tick();
+    assert_eq!(sim.get(out), 1);
+    sim.set(rst, 1);
+    sim.tick();
+    assert_eq!(sim.get(out), 0);
+    println!("{}", rrtl_sv::emit(&design).unwrap());
 }
-
-design.validate().unwrap();
-let compiled = design.compile().unwrap();
-
-// Simulate (the scalar oracle every accelerated backend is checked against).
-let mut sim = Simulator::new(&design, "Counter").unwrap();
-sim.set(en, 1);
-sim.tick();
-
-// Or emit SystemVerilog.
-println!("{}", rrtl_sv::emit(&design).unwrap());
 ```
+
+## Run the regression checks
+
+```sh
+cargo test --locked -p rrtl-core -p rrtl-sv-frontend --lib --tests
+cargo test --locked -p rrtl-sim-ir --lib --tests --features "jit aot"
+cargo run --locked --release -p rrtl-sim-ir --features jit --example picorv32_exec
+```
+
+The second command requires a C compiler. The last command imports the
+checked-in PicoRV32 design, runs three RV32I programs and checks their stores.
 
 ## Crates
 
