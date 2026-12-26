@@ -143,13 +143,12 @@ fn main() {
                 (start.elapsed().as_secs_f64(), sim.get_signal(o0).unwrap())
             };
             let (secs, check) = bench(&run);
-            let ok = if check == base_check { "ok" } else { "MISMATCH" };
+            assert_eq!(check, base_check, "partition mismatch for {groups} groups ({tag})");
             println!(
-                "partitioned K={groups:<2} {tag}: {:.3} s   {:>9.0} cyc/s   {:.2}x  [{}]",
+                "partitioned K={groups:<2} {tag}: {:.3} s   {:>9.0} cyc/s   {:.2}x  [ok]",
                 secs,
                 cycles as f64 / secs,
                 base / secs,
-                ok,
             );
         }
     }

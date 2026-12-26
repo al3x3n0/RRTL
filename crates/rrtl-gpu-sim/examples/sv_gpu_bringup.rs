@@ -114,10 +114,8 @@ fn main() {
             }
         }
     }
-    println!(
-        "CPU interp vs gold Simulator: {}",
-        if mismatches == 0 { "OK (40 cycles)" } else { "MISMATCH" }
-    );
+    assert_eq!(mismatches, 0, "CPU interpreter diverged from scalar simulation");
+    println!("CPU interpreter matched scalar simulation over 40 cycles");
 
     // ---- GPU bringup: same design on the wgpu backend, replicated across lanes. ----
     let lanes = 256;
@@ -156,9 +154,6 @@ fn main() {
             }
         }
     }
-    println!(
-        "GPU ({lanes} lanes) vs gold Simulator: {}  [{:.1} ms]",
-        if gpu_mismatch == 0 { "OK (20 cycles)" } else { "MISMATCH" },
-        t0.elapsed().as_secs_f64() * 1e3,
-    );
+    assert_eq!(gpu_mismatch, 0, "GPU diverged from scalar simulation");
+    println!("GPU ({lanes} lanes) matched 20 cycles in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
 }

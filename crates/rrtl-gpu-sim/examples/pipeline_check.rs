@@ -88,6 +88,7 @@ fn main() {
     let b0 = best[0];
     for (i, (n, _)) in progs.iter().enumerate() {
         let o = sims[i].get_signal(off(ao0));
-        println!("  {n:<13} {:>6.2} Mlc/s   ({:.2}x)   [{}]", mlc(best[i]), b0 / best[i], if o == bo {"OK"} else {"MISMATCH"});
+        assert!(o == bo, "pipeline_check: simulated outputs diverged");
+        println!("  {n:<13} {:>6.2} Mlc/s   ({:.2}x)   [OK]", mlc(best[i]), b0 / best[i]);
     }
 }

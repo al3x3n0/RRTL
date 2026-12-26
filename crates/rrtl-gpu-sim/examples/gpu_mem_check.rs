@@ -51,8 +51,7 @@ fn main() {
     let cpu_out: Vec<u32> = cpu.get_signal(rdata).unwrap().iter().map(|&v| v as u32).collect();
 
     let ok = gpu_out == cpu_out;
+    assert!(ok, "gpu_mem_check: simulated outputs diverged");
     println!(
-        "memory design: lanes={lanes} steps={steps}  GPU-interp vs CPU-SIMD: {}",
-        if ok { "OK" } else { "MISMATCH" }
-    );
+        "memory design: lanes={lanes} steps={steps}  GPU-interp vs CPU-SIMD: OK");
 }

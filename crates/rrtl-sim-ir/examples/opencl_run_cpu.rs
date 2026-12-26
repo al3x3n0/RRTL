@@ -2,14 +2,6 @@
 //! GPU and check it bit-exact against the Cranelift JIT — validates the GPU
 //! codegen's MEMORY support end to end.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example opencl_run_cpu
-fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
 mod cl {
     use std::ffi::c_void;
     use std::os::raw::{c_char, c_int};
@@ -35,8 +27,7 @@ mod cl {
     pub const TRUE: u32 = 1;
 }
 
-#[cfg(feature = "jit")]
-fn run() {
+fn main() {
     use rrtl_sim_ir::gpu_codegen::{emit_kernel, state_slots, Flavor};
     use rrtl_sim_ir::{jit::JitSimulator, lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
@@ -117,5 +108,7 @@ fn run() {
             gpu_pc == ref_pc && gpu_x10 == ref_x10,
             if all_same && gpu_pc == ref_pc && gpu_x10 == ref_x10 { "BIT-EXACT (memory works on GPU)" } else { "FAIL" }
         );
+        assert!(all_same, "GPU lanes disagreed");
+        assert_eq!((gpu_pc, gpu_x10), (ref_pc, ref_x10), "GPU trace mismatch");
     }
 }

@@ -48,7 +48,7 @@ fn main() {
     // Observation: the architecturally-visible memory interface (multi-bit ports
     // are split into name_i by the importer).
     let mut obs: Vec<usize> = Vec::new();
-    let mut push = |n: &str, out: &mut Vec<usize>| {
+    let push = |n: &str, out: &mut Vec<usize>| {
         if let Some(i) = idx(n) {
             out.push(i);
         }

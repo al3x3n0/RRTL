@@ -14,14 +14,6 @@
 //!
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example dyn_specialize
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::specialize::freeze_signals_program;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program, PackedEffect, PackedMachineProgram};
@@ -338,10 +330,6 @@ fn run() {
     println!("[B] reconfig (mode 1 → 2 at cycle {}):", total / 2);
     println!("    {} specialization(s), {} deopt(s) — guard caught the mode change & re-specialized to mode 2; bit-exact: {}",
         db.specializations, db.deopts, if db_mis == 0 { "YES" } else { "NO" });
-    println!("\n  => dynamic profile-guided re-JIT: {}",
-        if da_mis == 0 && db_mis == 0 {
-            "1.9–2.0x per-tick from a runtime quasi-constant, guarded + deopt-safe, bit-exact"
-        } else {
-            "FAIL"
-        });
+    assert_eq!(trace_a, ref_a, "static configuration mismatch");
+    assert_eq!(trace_b, ref_b, "reconfiguration mismatch");
 }

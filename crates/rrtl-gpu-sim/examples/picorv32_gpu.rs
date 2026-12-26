@@ -128,14 +128,5 @@ fn main() {
         gr[0], gdn[0], if gpu_ok { "PASS" } else { "FAIL" }, gpu_tput,
     );
     println!("  bit-exact vs CPU interp (first {val} lanes): {}", if bit_exact { "YES" } else { "NO" });
-    if !(gpu_ok && bit_exact) {
-        // Beyond a few thousand lanes the M3 GPU exceeds a per-lane state /
-        // dispatch resource ceiling for this 21k-op core and lanes execute
-        // partially — a real device limit, not a logic bug (lower lane counts
-        // are bit-exact). Report rather than panic so this stays a usable
-        // characterization sweep.
-        println!("  NOTE: incorrect at {lanes} lanes — exceeds the GPU resource ceiling for this core");
-    } else {
-        println!("  => bit-exact, {gpu_tput:.1} M-lane-cyc/s");
-    }
+    assert!(gpu_ok && bit_exact, "PicoRV32 produced an incorrect result at {lanes} lanes");
 }

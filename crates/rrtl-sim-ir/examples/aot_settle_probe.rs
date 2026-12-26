@@ -7,14 +7,6 @@
 //! is the lever. Also reports the comb-stream fraction of total tick work.
 //! Build: cargo run --release --features aot -p rrtl-sim-ir --example aot_settle_probe -- bench/sv/picorv32.v
 fn main() {
-    #[cfg(not(feature = "aot"))]
-    println!("build with --features aot");
-    #[cfg(feature = "aot")]
-    run();
-}
-
-#[cfg(feature = "aot")]
-fn run() {
     use rrtl_sim_ir::{aot::AotSimulator, lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
     use std::time::Instant;

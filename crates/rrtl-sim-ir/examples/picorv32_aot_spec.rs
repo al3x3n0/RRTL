@@ -7,14 +7,6 @@
 //! keep. Best-of-N interleaved for a fair thermal profile.
 //! Build: cargo run --release --features aot -p rrtl-sim-ir --example picorv32_aot_spec -- [N]
 fn main() {
-    #[cfg(not(feature = "aot"))]
-    println!("build with --features aot");
-    #[cfg(feature = "aot")]
-    run();
-}
-
-#[cfg(feature = "aot")]
-fn run() {
     use rrtl_sim_ir::specialize::specialize_program;
     use rrtl_sim_ir::{aot::AotSimulator, lower_to_machine_program, lower_to_packed_program, PackedMachineProgram};
     use rrtl_sv_frontend::import_sv;

@@ -99,5 +99,6 @@ fn main() {
     let ok = oa == ob && oa == oc;
     println!("  A fuse        {:>6.2} Mlc/s", mlc(ta));
     println!("  B plain       {:>6.2} Mlc/s", mlc(tb));
-    println!("  C slotalloc   {:>6.2} Mlc/s   (C/B {:.2}x)   [{}]", mlc(tc), tb / tc, if ok { "OK" } else { "MISMATCH" });
+    assert!(ok, "slotalloc_check: simulated outputs diverged");
+    println!("  C slotalloc   {:>6.2} Mlc/s   (C/B {:.2}x)   [OK]", mlc(tc), tb / tc);
 }

@@ -17,14 +17,6 @@
 //! plain and specialized programs, and report throughput + a bit-exact bus-trace
 //! check. Best-of-N interleaved for a fair thermal profile.
 //! Build: cargo run --release --features aot -p rrtl-sim-ir --example picorv32_aot_subset -- [N]
-fn main() {
-    #[cfg(not(feature = "aot"))]
-    println!("build with --features aot");
-    #[cfg(feature = "aot")]
-    run();
-}
-
-#[cfg(feature = "aot")]
 struct Io {
     clk: usize,
     resetn: usize,
@@ -37,7 +29,6 @@ struct Io {
     trap: usize,
 }
 
-#[cfg(feature = "aot")]
 struct RunResult {
     bus: Vec<(u32, u32, u32)>, // (addr, wdata, wstrb) per ready handshake
     ever1: Vec<bool>,
@@ -49,7 +40,6 @@ struct RunResult {
 /// driving a 1-cycle-latency RAM holding `prog`. Records the bus transaction
 /// trace; if `track` is set, records which of those signals was ever non-zero
 /// (for profiling). Times only the cycle loop, not compilation.
-#[cfg(feature = "aot")]
 fn run_pico(
     machine: &rrtl_sim_ir::PackedMachineProgram,
     io: &Io,
@@ -116,8 +106,7 @@ fn run_pico(
     RunResult { bus, ever1, secs, trap }
 }
 
-#[cfg(feature = "aot")]
-fn run() {
+fn main() {
     use rrtl_sim_ir::specialize::freeze_signals_program;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;

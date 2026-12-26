@@ -5,24 +5,14 @@
 //! the FULL address space in a few KB. Here picorv32 runs with code at address 0
 //! and its stack near 1 GB; the dense harness (a flat Vec) would need a gigabyte.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example sparse_mem -- bench/sv/picorv32.v
-fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
 const PAGE_WORDS: usize = 1024; // 4 KiB pages (1024 × 32-bit words)
 
 /// Demand-paged sparse memory over the full 32-bit (word-addressed) space: a page
 /// is allocated on first write; unwritten addresses read as 0.
-#[cfg(feature = "jit")]
 #[derive(Default)]
 struct SparseMem {
     pages: std::collections::HashMap<u32, Box<[u32; PAGE_WORDS]>>,
 }
-#[cfg(feature = "jit")]
 impl SparseMem {
     fn read(&self, word: u32) -> u32 {
         let (pg, off) = (word / PAGE_WORDS as u32, (word % PAGE_WORDS as u32) as usize);
@@ -50,8 +40,7 @@ impl SparseMem {
     }
 }
 
-#[cfg(feature = "jit")]
-fn run() {
+fn main() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
@@ -142,5 +131,5 @@ fn run() {
     println!("  => the full 32-bit space is modeled in {} KiB; only touched pages cost RAM.", mem.ram_bytes() / 1024);
     println!("     In a bulk-synchronous batch (§4g.13) each instance carries its own sparse memory,");
     println!("     so N CPUs in a 4 GiB space cost N×(touched pages), not N×4 GiB.");
-    println!("  {}", if result == Some(20) { "[PASS] high-address stack + low code, bit-exact" } else { "[FAIL]" });
+    assert_eq!(result, Some(20), "incorrect high-address stack result");
 }

@@ -14,14 +14,6 @@
 //! We measure generic vs specialized from reset on the same program, and check
 //! bit-exactness by comparing the full memory-bus transaction trace.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example picorv32_specialize -- bench/sv/picorv32.v
-fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
 struct Io {
     clk: usize,
     resetn: usize,
@@ -34,7 +26,6 @@ struct Io {
     trap: usize,
 }
 
-#[cfg(feature = "jit")]
 struct RunResult {
     bus: Vec<(u32, u32, u32)>, // (addr, wdata, wstrb) per ready handshake
     ever1: Vec<bool>,
@@ -45,7 +36,6 @@ struct RunResult {
 /// Run picorv32 from reset for `cycles`, driving a 1-cycle-latency RAM holding
 /// `prog`. Records the bus transaction trace; if `track` is set, records which of
 /// those signals was ever non-zero (for profiling). Times only the cycle loop.
-#[cfg(feature = "jit")]
 fn run_pico(
     machine: &rrtl_sim_ir::PackedMachineProgram,
     io: &Io,
@@ -112,8 +102,7 @@ fn run_pico(
     RunResult { bus, ever1, secs, trap }
 }
 
-#[cfg(feature = "jit")]
-fn run() {
+fn main() {
     use rrtl_sim_ir::specialize::freeze_signals_program;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
@@ -227,9 +216,8 @@ fn run() {
     println!("  generic JIT     : {:.2} Mcyc/s", cycles as f64 / g.secs / 1e6);
     println!("  specialized JIT : {:.2} Mcyc/s   =>  {:.2}x", cycles as f64 / s.secs / 1e6, g.secs / s.secs);
     println!("  bus-trace bit-exact (generic == specialized): {}", if bit_exact { "YES" } else { "NO" });
-    println!("\n  => {}", if bit_exact && result.is_some() {
-        "profiled the live ISA subset, froze the rest, DCE'd unused datapaths — bit-exact"
-    } else {
-        "FAIL (no result stored or traces diverged)"
-    });
+    assert!(bit_exact, "specialization changed the memory trace or trap");
+    assert_eq!(g.trap, 0, "unexpected trap");
+    assert_eq!(result, Some(495_000), "wrong sum stored at 0x40");
+    assert!(g.bus.contains(&(0x40, 495_000, 15)), "missing full-word store");
 }

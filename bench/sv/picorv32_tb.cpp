@@ -1,7 +1,8 @@
 // Verilator throughput harness for picorv32, mirroring the RRTL JIT bench
 // (crates/rrtl-sim-ir/examples/picorv32_bench.rs) exactly: same program (loaded
 // from picorv32_prog.hex), same 1-cycle-pulse memory protocol, same cycle count.
-// Reports Mcyc/s for an apples-to-apples comparison.
+// MEM_LAT adds wait cycles per transaction. An optional third argument
+// records the inputs and bus outputs for differential tests.
 #include "Vpicorv32.h"
 #include "verilated.h"
 #include <chrono>
@@ -19,6 +20,16 @@ int main(int argc, char** argv) {
     long n = (argc > 1) ? std::strtol(argv[1], nullptr, 10) : 5000000;
     const char* hex = (argc > 2) ? argv[2] : "picorv32_prog.hex";
 
+    if (n <= 0) { std::fprintf(stderr, "expected positive cycle count\n"); return 1; }
+    const char* lat = std::getenv("MEM_LAT");
+    uint64_t latency = lat ? std::strtoull(lat, nullptr, 10) : 0;
+    uint64_t wait = 0;
+    std::ofstream trace;
+    if (argc > 3) {
+        trace.open(argv[3]);
+        if (!trace) { std::fprintf(stderr, "cannot write %s\n", argv[3]); return 1; }
+    }
+
     std::vector<uint32_t> mem(MEMW, 0);
     {
         std::ifstream f(hex);
@@ -32,6 +43,8 @@ int main(int argc, char** argv) {
     }
 
     Vpicorv32* top = new Vpicorv32;
+    top->irq = 0;
+    top->pcpi_wr = top->pcpi_rd = top->pcpi_wait = top->pcpi_ready = 0;
     top->clk = 0;
     top->resetn = 0;
     top->mem_ready = 0;
@@ -47,7 +60,9 @@ int main(int argc, char** argv) {
         uint64_t wstrb = top->mem_wstrb;
         uint64_t wdata = top->mem_wdata;
 
-        uint64_t ready = (valid && !prev_ready) ? 1 : 0;
+        bool request = valid && !prev_ready;
+        uint64_t ready = request && wait == latency;
+        wait = request && !ready ? wait + 1 : 0;
         uint64_t rdata = 0;
         if (ready) {
             size_t widx = ((size_t)(addr >> 2)) & (MEMW - 1);
@@ -74,8 +89,28 @@ int main(int argc, char** argv) {
         top->eval();
         top->clk = 1;
         top->eval();
+        if (top->trap) {
+            std::fprintf(stderr, "unexpected trap at cycle %ld\n", c);
+            top->final();
+            delete top;
+            return 1;
+        }
+        if (trace.is_open()) {
+            trace << resetn << ' ' << ready << ' ' << rdata << ' '
+                  << +top->trap << ' ' << +top->mem_valid << ' ' << +top->mem_instr << ' '
+                  << top->mem_addr << ' ' << +top->mem_wstrb << ' ' << top->mem_wdata << ' '
+                  << +top->mem_la_read << ' ' << +top->mem_la_write << ' '
+                  << top->mem_la_addr << ' ' << +top->mem_la_wstrb << ' '
+                  << top->mem_la_wdata << '\n';
+        }
     }
     auto t1 = std::chrono::steady_clock::now();
+    top->final();
+    if (trace.is_open()) {
+        trace.close();
+        delete top;
+        return trace ? 0 : 1;
+    }
     double dt = std::chrono::duration<double>(t1 - t0).count();
     std::printf("Verilator picorv32: %ld cycles, %llu mem reads, %.2f Mcyc/s (%.1f ms)\n",
                 n, (unsigned long long)fetches, n / dt / 1e6, dt * 1e3);

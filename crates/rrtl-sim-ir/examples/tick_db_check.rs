@@ -2,14 +2,6 @@
 //! single-buffer tick and via tick_db(cur, nxt)+swap, and check they agree.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example tick_db_check
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
@@ -60,5 +52,5 @@ fn run() {
         }
     }
     println!("tick_db vs single-buffer over 300 cycles: {mism} mismatches");
-    println!("  => {}", if mism == 0 { "double-buffered tick is bit-exact" } else { "FAIL" });
+    assert_eq!(mism, 0, "double-buffered tick diverged");
 }

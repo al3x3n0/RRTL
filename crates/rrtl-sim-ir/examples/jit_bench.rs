@@ -2,14 +2,6 @@
 //! 32-bit mul-add datapath. Build with `--features jit`.
 //! Usage: cargo run --release --features jit -p rrtl-sim-ir --example jit_bench -- [width depth ticks]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use std::time::Instant;
     use rrtl_core::{compile, lit_u, uint, Design, Signal};
     use rrtl_sim_ir::{jit::{JitSimulator, SimdJitSimulator}, lower_to_machine_program, lower_to_packed_program, SimBackend, SimdCpuSimulator, SingleLaneMachineSimulator};
@@ -48,15 +40,18 @@ fn run() {
     let mut cpu = SimdCpuSimulator::new(program.clone(), 1).unwrap();
 
     // correctness sanity (10 cycles)
-    let mut ok = true;
+    assert!(width > 0, "the design must have outputs");
     for c in 0..10u32 {
         let dv = (c.wrapping_mul(2654435761)) as u64;
         jit.set_signal(idx("clk"), 1); jit.set_signal(idx("din"), dv);
         cpu.set_signal(h("clk"), &[1]).unwrap(); cpu.set_signal(h("din"), &[dv as u128]).unwrap();
         jit.tick(); cpu.tick().unwrap();
-        if jit.get_signal(idx("o0")) != cpu.get_signal(h("o0")).unwrap()[0] as u64 { ok = false; }
+        for output in 0..width {
+            let name = format!("o{output}");
+            let expected = cpu.get_signal(h(&name)).unwrap()[0] as u64;
+            assert_eq!(jit.get_signal(idx(&name)), expected, "JIT mismatch on {name}");
+        }
     }
-    println!("  correctness (jit vs simd-cpu/1): [{}]", if ok {"OK"} else {"MISMATCH"});
 
     jit.set_signal(idx("clk"), 1); jit.set_signal(idx("din"), 12345);
     cpu.set_signal(h("clk"), &[1]).unwrap(); cpu.set_signal(h("din"), &[12345]).unwrap();

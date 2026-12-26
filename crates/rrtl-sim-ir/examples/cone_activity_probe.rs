@@ -5,14 +5,6 @@
 //! low, the skip win is real; if cones are interconnected (decoder feeds all), high.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example cone_activity_probe -- [cycles]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program, PackedBlock, PackedEffect, PackedInstrKind};
     use rrtl_sv_frontend::import_sv;

@@ -3,14 +3,6 @@
 //! shift, and sign-extension are where signed ≠ unsigned at the bit level.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example signed_check
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
@@ -23,10 +15,7 @@ fn run() {
       assign umul_of_s = a * b;    // signed product assigned to UNSIGNED 16b
     endmodule
     "#;
-    let imported = match import_sv(src, Some("stest")) {
-        Ok(i) => i,
-        Err(e) => { println!("LOWER FAILED: {e}"); return; }
-    };
+    let imported = import_sv(src, Some("stest")).expect("import signed arithmetic");
     let compiled = rrtl_core::compile(&imported.design).expect("compile");
     let program = lower_to_packed_program(&compiled, "stest").expect("lower");
     let machine = lower_to_machine_program(&program);
@@ -62,5 +51,5 @@ fn run() {
     ok &= check("s4_to_u8", sim.get_signal(s4_to_u8) & 0xff, 0xF8);
     ok &= check("smul", sim.get_signal(smul) & 0xffff, 0x14);  // -5 * -4 = 20
 
-    println!("\n  => {}", if ok { "signed coercion CORRECT" } else { "GAPS found (see WRONG above)" });
+    assert!(ok, "signed arithmetic mismatch");
 }

@@ -4,14 +4,6 @@
 //! the RTL structure? Counts machine instrs and generated-C size before/after.
 //! Build: cargo run --release --features aot -p rrtl-sim-ir --example aot_specialize_probe -- bench/sv/picorv32.v
 fn main() {
-    #[cfg(not(feature = "aot"))]
-    println!("build with --features aot");
-    #[cfg(feature = "aot")]
-    run();
-}
-
-#[cfg(feature = "aot")]
-fn run() {
     use rrtl_sim_ir::specialize::specialize_program;
     use rrtl_sim_ir::{aot, lower_to_machine_program, lower_to_packed_program, PackedMachineProgram};
     use rrtl_sv_frontend::import_sv;

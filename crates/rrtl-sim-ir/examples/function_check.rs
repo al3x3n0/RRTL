@@ -4,14 +4,6 @@
 //! plus calling the function in both an always_ff and a continuous assign.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example function_check
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;

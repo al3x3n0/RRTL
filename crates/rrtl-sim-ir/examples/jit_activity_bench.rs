@@ -12,14 +12,6 @@
 //!
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example jit_activity_bench -- [lanes depth ticks]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_core::{compile, lit_u, mux, uint, Design, Expr, Signal};
     use rrtl_sim_ir::{jit::JitSimulator, lower_to_machine_program, lower_to_packed_program};
     use std::time::Instant;
@@ -114,7 +106,7 @@ fn run() {
             ticks as f64 / best / 1e6
         };
 
-        println!("  {label}: correctness [{}]", if ok { "OK" } else { "MISMATCH" });
+        assert!(ok, "{label}: activity JIT diverged from plain JIT");
 
         // IDLE
         for j in [&mut plain, &mut act, &mut act_m] {

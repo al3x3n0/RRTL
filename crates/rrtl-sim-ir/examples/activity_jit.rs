@@ -14,14 +14,6 @@
 //! per-PE registered inputs that change at geometric rates (PE i every 2^i
 //! cycles), so low-index PEs are hot and high-index PEs are almost always idle.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example activity_jit -- [K]
-fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
 fn gen_sv(k: usize) -> String {
     // Heavy PE: a deep dependent multiply chain, so a partition's tick is real
     // work (skipping it saves far more than the activity check costs).
@@ -61,8 +53,7 @@ fn gen_sv(k: usize) -> String {
     s
 }
 
-#[cfg(feature = "jit")]
-fn run() {
+fn main() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program, slice_packed_program, PackedEffect, PackedSliceGroup};
     use rrtl_sv_frontend::import_sv;
@@ -234,4 +225,5 @@ fn run() {
     println!("  activity  : {:.2} Mcyc/s | {ticks_sk} partition-ticks ({:.0}% SKIPPED)",
         cycles as f64 / s_sk / 1e6, 100.0 * (1.0 - ticks_sk as f64 / total as f64));
     println!("  speedup   : {:.2}x | bit-exact: {}", s_pl / s_sk, if exact { "YES" } else { "NO" });
+    assert!(exact, "partition activity changed the reference trace");
 }

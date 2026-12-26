@@ -80,6 +80,7 @@ fn main() {
         match try_validate(sv, top, 20) {
             Ok(_) => { println!("{name:<18} {:<10}", "OK"); ok += 1; }
             Err(e) => {
+                assert!(!e.starts_with("MISMATCH"), "{name}: {e}");
                 let stage = e.split(':').next().unwrap_or("?");
                 let short: String = e.chars().take(64).collect();
                 println!("{name:<18} {stage:<10} {short}");

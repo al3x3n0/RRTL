@@ -106,11 +106,10 @@ fn main() {
         .collect();
 
     let ok = gpu_o == cpu_o;
+    assert!(ok, "gpu_throughput: simulated outputs diverged");
     println!(
-        "  CPU-SIMD {:>8.1} Mlc/s   GPU-interp {:>8.1} Mlc/s   ({:.1}x)   [{}]",
+        "  CPU-SIMD {:>8.1} Mlc/s   GPU-interp {:>8.1} Mlc/s   ({:.1}x)   [OK]",
         mlc(cpu_best),
         mlc(gpu_best),
-        cpu_best / gpu_best,
-        if ok { "OK" } else { "MISMATCH" },
-    );
+        cpu_best / gpu_best);
 }

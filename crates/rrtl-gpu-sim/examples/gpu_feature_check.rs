@@ -52,8 +52,7 @@ fn main() {
     cpu.tick_many(steps).unwrap();
     let cpu_out: Vec<u32> = cpu.get_signal(out).unwrap().iter().map(|&v| v as u32).collect();
 
+    assert!(gpu_out == cpu_out, "gpu_feature_check: simulated outputs diverged");
     println!(
-        "concat + reset design: lanes={lanes} steps={steps}  GPU-interp vs CPU-SIMD: {}",
-        if gpu_out == cpu_out { "OK" } else { "MISMATCH" }
-    );
+        "concat + reset design: lanes={lanes} steps={steps}  GPU-interp vs CPU-SIMD: OK");
 }

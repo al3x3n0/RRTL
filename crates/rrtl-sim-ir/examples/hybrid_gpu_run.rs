@@ -113,4 +113,5 @@ fn main() {
         "  =>  [{}]",
         if ok { "BIT-EXACT: hybrid (CRC on BMMA, acc/count gate) == full gate kernel on real GPU" } else { "FAIL" }
     );
+    assert!(ok, "hybrid kernel diverged from gate kernel");
 }

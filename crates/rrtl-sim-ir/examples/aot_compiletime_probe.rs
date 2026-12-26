@@ -5,14 +5,6 @@
 //! plain vs specialized C for a design, best-of-3.
 //! Build: cargo run --release --features aot -p rrtl-sim-ir --example aot_compiletime_probe -- bench/sv/picorv32.v picorv32
 fn main() {
-    #[cfg(not(feature = "aot"))]
-    println!("build with --features aot");
-    #[cfg(feature = "aot")]
-    run();
-}
-
-#[cfg(feature = "aot")]
-fn run() {
     use rrtl_sim_ir::specialize::specialize_program;
     use rrtl_sim_ir::{aot, lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;

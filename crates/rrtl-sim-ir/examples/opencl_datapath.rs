@@ -24,7 +24,6 @@ extern "C" {
     fn clCreateKernel(p: Id, name: *const c_char, e: *mut c_int) -> Id;
     fn clCreateBuffer(ctx: Id, flags: u64, size: usize, host: *mut c_void, e: *mut c_int) -> Id;
     fn clEnqueueWriteBuffer(q: Id, b: Id, block: u32, off: usize, size: usize, p: *const c_void, n: u32, wl: *const Id, ev: *mut Id) -> c_int;
-    fn clEnqueueReadBuffer(q: Id, b: Id, block: u32, off: usize, size: usize, p: *mut c_void, n: u32, wl: *const Id, ev: *mut Id) -> c_int;
     fn clSetKernelArg(k: Id, i: u32, size: usize, val: *const c_void) -> c_int;
     fn clEnqueueNDRangeKernel(q: Id, k: Id, dim: u32, off: *const usize, g: *const usize, l: *const usize, n: u32, wl: *const Id, ev: *mut Id) -> c_int;
     fn clFinish(q: Id) -> c_int;

@@ -6,14 +6,6 @@
 //! neutral there; this is the regime (huge designs) where it pays.
 //! Build: cargo run --release --features aot -p rrtl-sim-ir --example aot_bank -- [N_REGS] [CYCLES]
 fn main() {
-    #[cfg(not(feature = "aot"))]
-    println!("build with --features aot");
-    #[cfg(feature = "aot")]
-    run();
-}
-
-#[cfg(feature = "aot")]
-fn run() {
     use rrtl_core::{compile, lit_u, uint, Design};
     use rrtl_sim_ir::{aot::AotSimulator, lower_to_machine_program, lower_to_packed_program};
     use std::time::Instant;

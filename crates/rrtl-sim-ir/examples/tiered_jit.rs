@@ -18,14 +18,6 @@
 //!
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example tiered_jit
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::specialize::freeze_signals_program;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program, PackedEffect, PackedMachineProgram};
@@ -375,6 +367,5 @@ fn run() {
     println!("     in the fast tier ({:.0}% at 64-cycle blips) where the exact-freeze policy gives up ({:.0}%).",
         bpct_b, fpct_b);
     println!("     Cached specializations make re-promotion free; guard keeps it bit-exact.");
-    println!("     Net wall-clock gain is gated by per-tick compute vs per-cycle I/O (see notes). {}",
-        if ok_a && ok_b { "All bit-exact." } else { "FAIL" });
+    assert!(ok_a && ok_b, "tiered execution diverged");
 }

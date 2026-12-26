@@ -110,15 +110,14 @@ fn main() {
             let gpu_out = gpu.get_signal(o0).unwrap();
             eprintln!("[lanes={lanes}] GPU {tag} done ({gpu_secs:.3}s)");
             let ok = (0..lanes).all(|i| (cpu_out[i] as u32) == gpu_out[i]);
-            let _ = tag;
+            assert!(ok, "GPU/CPU mismatch for {tag} at {lanes} lanes");
             line.push_str(&format!(
-                "  {:>14.0} {:>5.1}x{}",
+                "  {:>14.0} {:>5.1}x",
                 mlc(lanes, gpu_secs),
                 cpu_secs / gpu_secs,
-                if ok { "" } else { "!" },
             ));
         }
         println!("{line}");
     }
-    println!("\n(x = speedup vs CPU-SIMD; trailing ! = GPU/CPU MISMATCH)");
+    println!("\n(x = speedup vs CPU-SIMD)");
 }

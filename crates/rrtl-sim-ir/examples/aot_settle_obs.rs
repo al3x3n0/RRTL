@@ -4,14 +4,6 @@
 //! throughput. Run twice to A/B: normal (settle_obs) vs AOT_NOOBS=1 (full settle).
 //! Build: cargo run --release --features "aot jit" -p rrtl-sim-ir --example aot_settle_obs -- [N]
 fn main() {
-    #[cfg(not(all(feature = "aot", feature = "jit")))]
-    println!("build with --features \"aot jit\"");
-    #[cfg(all(feature = "aot", feature = "jit"))]
-    run();
-}
-
-#[cfg(all(feature = "aot", feature = "jit"))]
-fn run() {
     use rrtl_sim_ir::{aot::AotSimulator, jit::JitSimulator, lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
     use std::time::Instant;

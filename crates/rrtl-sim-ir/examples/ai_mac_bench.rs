@@ -5,14 +5,6 @@
 //! current I32X4 vector JIT wastes on INT8/INT16 values.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example ai_mac_bench -- [W cycles lanes]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_core::{compile, uint, Design};
     use rrtl_sim_ir::jit::SimdJitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};

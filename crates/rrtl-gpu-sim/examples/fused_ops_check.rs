@@ -89,11 +89,10 @@ fn main() {
 
     let (pt, po) = run(&plain);
     let (ft, fo) = run(&fused);
+    assert!(po == fo, "fused_ops_check: simulated outputs diverged");
     println!(
-        "  GPU plain {:>6.2} Mlc/s   fused {:>6.2} Mlc/s   ({:.2}x)   [{}]",
+        "  GPU plain {:>6.2} Mlc/s   fused {:>6.2} Mlc/s   ({:.2}x)   [OK]",
         mlc(pt),
         mlc(ft),
-        pt / ft,
-        if po == fo { "OK" } else { "MISMATCH" },
-    );
+        pt / ft);
 }

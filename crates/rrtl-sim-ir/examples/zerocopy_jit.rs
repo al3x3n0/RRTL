@@ -10,14 +10,6 @@
 //! port comb alias), read straight from `cur`. Each partition's program is the full
 //! (already global-indexed) program with only the ops it owns retained — no remap.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example zerocopy_jit -- [stages] [groups]
-fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
 fn gen_sv(n: usize) -> String {
     // A flat N-stage register pipeline (no module instances): stage i feeds i+1, so
     // a register-cone partition cut leaves a true register on the boundary.
@@ -35,8 +27,7 @@ fn gen_sv(n: usize) -> String {
     s
 }
 
-#[cfg(feature = "jit")]
-fn run() {
+fn main() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{
         lower_to_machine_program, lower_to_packed_program, partition_registers_balanced,
@@ -134,9 +125,5 @@ fn run() {
     println!("zero-copy partitioned JIT — flat {n}-stage pipeline, {} partitions, {cuts} register signals, {cycles} cycles", masks.len());
     println!("  monolithic (reference) : {:.2} Mcyc/s", cycles as f64 / mono_secs / 1e6);
     println!("  zero-copy partitioned  : {:.2} Mcyc/s | mismatches {mism}", cycles as f64 / zc_secs / 1e6);
-    println!("  => {}", if mism == 0 {
-        "partitions share one state, read boundary registers directly from cur — NO exchange, bit-exact"
-    } else {
-        "FAIL (diverged)"
-    });
+    assert_eq!(mism, 0, "shared-state partitions diverged");
 }

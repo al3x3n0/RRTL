@@ -12,17 +12,9 @@
 //!   - incremental recompile of a single partition,
 //!   - bit-exact partitioned execution vs the monolithic JIT.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example partitioned_jit -- [K]
-fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
 /// Generate a large memory-free design: `k` independent PEs (deep multiply
 /// pipelines) fed from `din`, outputs XOR-reduced to `dout`. Partitions cleanly
 /// by instance (`top.pe{i}`), with all cross-partition signals register-stable.
-#[cfg(feature = "jit")]
 fn gen_sv(k: usize) -> String {
     let mut s = String::new();
     // SALT is internal (parameter), so each PE's only boundary input is `din`
@@ -51,8 +43,7 @@ fn gen_sv(k: usize) -> String {
     s
 }
 
-#[cfg(feature = "jit")]
-fn run() {
+fn main() {
     use rayon::prelude::*;
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program, slice_packed_program, PackedSliceGroup};
@@ -186,9 +177,5 @@ fn run() {
     println!("  partitioned PARALLEL (rayon) : {:.1} ms   =>  {:.2}x vs monolithic", mc(par_secs), mono_secs / par_secs);
     println!("  incremental (recompile 1 PE) : {:.1} ms   =>  {:.0}x cheaper than full", mc(incr_secs), mono_secs / incr_secs.max(1e-9));
     println!("\nexecution ({cycles} cycles): partitioned vs monolithic mismatches = {mism}");
-    println!("  => {}", if mism == 0 {
-        "parallel + incremental compile, bit-exact partitioned execution"
-    } else {
-        "FAIL (partitioned execution diverged)"
-    });
+    assert_eq!(mism, 0, "partitioned execution diverged");
 }

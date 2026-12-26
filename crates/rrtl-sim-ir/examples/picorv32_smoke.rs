@@ -5,21 +5,15 @@
 //! Confirms the end-to-end path works on a real design. Not a correctness oracle.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example picorv32_smoke -- [path] [N]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::{jit::JitSimulator, lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
     use std::time::Instant;
 
     let args: Vec<String> = std::env::args().collect();
-    let path = args.get(1).map(|s| s.as_str()).unwrap_or("/tmp/picorv32.v");
-    let n: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(200_000);
+    let path = args.get(1).map(String::as_str).unwrap_or(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/../../bench/sv/picorv32.v"
+    ));
+    let n: usize = args.get(2).map_or(200_000, |arg| arg.parse().expect("invalid cycle count"));
 
     let src = std::fs::read_to_string(path).expect("read picorv32.v");
     let imported = import_sv(&src, Some("picorv32")).expect("import_sv");
@@ -80,5 +74,7 @@ fn run() {
         "  ran {n} cycles, mem requests={fetches}, trap-cycles={traps}, {mcyc:.2} Mcyc/s {:.1} ms",
         dt.as_secs_f64() * 1e3
     );
+    assert_eq!(traps, 0, "PicoRV32 trapped while executing NOPs");
+    assert!(fetches > 0, "no memory requests in {n} cycles including reset");
     println!("  [OK] picorv32 compiled and executed through the JIT");
 }

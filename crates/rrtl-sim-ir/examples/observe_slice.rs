@@ -4,14 +4,6 @@
 //! dead and is pruned. Static (the observed set is fixed), so the pruned program
 //! is bit-exact on the observation and runs faster on every backend — here the JIT.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example observe_slice
-fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
 fn gen_sv(k: usize, d: usize) -> String {
     // K independent depth-d multiply pipelines, each driving its own output.
     let consts = ["9e3779b1", "85ebca77", "c2b2ae35", "27d4eb2f", "165667b1", "ff51afd7"];
@@ -39,8 +31,7 @@ fn gen_sv(k: usize, d: usize) -> String {
     s
 }
 
-#[cfg(feature = "jit")]
-fn run() {
+fn main() {
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{cone_of_influence, lower_to_machine_program, lower_to_packed_program, slice_present, PackedMachineProgram};
     use rrtl_sv_frontend::import_sv;

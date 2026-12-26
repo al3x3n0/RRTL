@@ -11,7 +11,7 @@
 //! Build: cargo run --release --features "aot jit" -p rrtl-sim-ir --example hybrid_sim -- [lanes steps]
 use rrtl_sim_ir::linear_aot::LinearAot;
 use rrtl_sim_ir::{
-    cone_of_influence, lower_to_machine_program, lower_to_packed_program, slice_present, SimdCpuSimulator,
+    cone_of_influence, lower_to_packed_program, slice_present, SimdCpuSimulator,
 };
 use rrtl_sv_frontend::import_sv;
 use std::time::Instant;
@@ -119,7 +119,7 @@ fn main() {
     // interpreter). full vector-JIT vs (linear-AOT + sliced vector-JIT).
     #[cfg(feature = "jit")]
     {
-        use rrtl_sim_ir::jit::SimdJitSimulator;
+        use rrtl_sim_ir::{jit::SimdJitSimulator, lower_to_machine_program};
         let machine_full = lower_to_machine_program(&program);
         let machine_nl = lower_to_machine_program(&nl_program);
         match (

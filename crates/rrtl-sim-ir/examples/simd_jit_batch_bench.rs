@@ -5,14 +5,6 @@
 //!
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example simd_jit_batch_bench -- [lanes width depth cycles]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_core::{compile, lit_u, uint, Design, Signal};
     use rrtl_sim_ir::{jit::SimdJitSimulator, lower_to_machine_program, lower_to_packed_program, SimdCpuSimulator};
     use std::time::Instant;
@@ -60,12 +52,20 @@ fn run() {
     cpu.set_signal(h("clk"), &vec![1u128; real_lanes]).unwrap();
     cpu.set_signal(h("din"), &din_lanes).unwrap();
 
-    // correctness: a few cycles, JIT vs interpreter, all lanes
-    for _ in 0..5 { jit.tick(); cpu.tick().unwrap(); }
-    let mut ok = true;
-    let cv = cpu.get_signal(h("o0")).unwrap();
-    for l in 0..real_lanes { if jit.get_signal(l, idx("o0")) as u128 != cv[l] { ok = false; } }
-    println!("  correctness (JIT vs SIMD-interp, lane o0): [{}]", if ok { "OK" } else { "MISMATCH" });
+    assert!(width > 0 && real_lanes > 0, "empty batch or design");
+    for cycle in 0..5 {
+        jit.tick();
+        cpu.tick().unwrap();
+        for output in 0..width {
+            let name = format!("o{output}");
+            let expected = cpu.get_signal(h(&name)).unwrap();
+            let index = idx(&name);
+            for (lane, &value) in expected.iter().enumerate() {
+                assert_eq!(jit.get_signal(lane, index) as u128, value, "cycle {cycle}, lane {lane}, {name}");
+            }
+        }
+    }
+    println!("  matched all {width} outputs on {real_lanes} lanes over five cycles");
 
     // throughput
     let lane_cyc = (real_lanes * cycles) as f64;

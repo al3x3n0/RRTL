@@ -99,11 +99,10 @@ fn main() {
     let (orig_t, orig_o) = run(&orig);
     let (spec_t, spec_o) = run(&spec);
     let ok = orig_o == spec_o;
+    assert!(ok, "specialize_check: simulated outputs diverged");
     println!(
-        "  GPU orig {:>7.1} Mlc/s   spec {:>7.1} Mlc/s   ({:.2}x)   [{}]",
+        "  GPU orig {:>7.1} Mlc/s   spec {:>7.1} Mlc/s   ({:.2}x)   [OK]",
         mlc(orig_t),
         mlc(spec_t),
-        orig_t / spec_t,
-        if ok { "OK" } else { "MISMATCH" },
-    );
+        orig_t / spec_t);
 }

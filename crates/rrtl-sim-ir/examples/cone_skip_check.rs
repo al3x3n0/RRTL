@@ -82,7 +82,7 @@ fn main() {
             }
         }
     }
-    println!("  correctness (tick vs tick_activity): [{}]", if mismatch {"MISMATCH"} else {"OK"});
+    assert!(!mismatch, "activity skipping changed the simulated outputs");
 
     // timing: oracle
     let time = |label: &str, sim: &mut PartitionedSimulator, use_act: bool| -> f64 {

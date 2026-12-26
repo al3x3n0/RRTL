@@ -75,7 +75,7 @@ fn main() {
             // enable: pulses 1-of-`duty`. correlated => same phase all lanes; decorrelated => per-lane phase.
             let en_v: Vec<u32> = (0..lanes as u32).map(|l| {
                 let phase = if correlated { 0 } else { (l as usize) % duty };
-                (((cyc + phase) % duty == 0) as u32)
+                ((cyc + phase) % duty == 0) as u32
             }).collect();
             // din changes only when enabled (held stable when idle).
             let din_v: Vec<u32> = (0..lanes).map(|l| if en_v[l] != 0 { (rng() & 0xff) as u32 } else {

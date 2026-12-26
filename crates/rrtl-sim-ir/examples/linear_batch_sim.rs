@@ -173,7 +173,8 @@ fn main() {
             }
         }
     }
-    println!("  batched-GEMM sim vs gate reference (3 lanes, 200 cycles): [{}]", if ok { "BIT-EXACT" } else { "FAIL" });
+    assert!(ok, "batched linear simulation diverged from the gate reference");
+    println!("  3 lanes matched the gate reference for 200 cycles");
 
     // ---- throughput: flatten state to a single Vec<u64> (no HashMap in the hot
     // loop), then keep ticking the bit-sliced matrices. ----

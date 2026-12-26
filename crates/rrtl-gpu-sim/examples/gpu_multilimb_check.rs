@@ -67,9 +67,8 @@ fn main() {
     cpu.tick_many(steps).unwrap();
     let cpu_o = cpu.get_signal(o).unwrap();
 
+    assert!(gpu_o == cpu_o, "gpu_multilimb_check: simulated outputs diverged");
     println!(
-        "64-bit design: lanes={lanes} steps={steps} max_limbs={}  GPU-interp vs CPU-SIMD: {}",
-        encoded.max_limbs,
-        if gpu_o == cpu_o { "OK" } else { "MISMATCH" }
-    );
+        "64-bit design: lanes={lanes} steps={steps} max_limbs={}  GPU-interp vs CPU-SIMD: OK",
+        encoded.max_limbs);
 }

@@ -35,7 +35,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let p = |i: usize, d: usize| args.get(i).and_then(|a| a.parse().ok()).unwrap_or(d);
     let (width, depth, lanes, steps) = (p(1, 8), p(2, 4), p(3, 1024), p(4, 64));
-    let wg = p(5, 64) as u32;
+    assert!(width > 0 && lanes > 0 && steps > 0);
+    let wg = u32::try_from(p(5, 64)).expect("workgroup size exceeds u32");
     println!("Wide width={width} depth={depth} lanes={lanes} steps={steps} wg={wg}");
 
     let design = build_wide(width, depth);
@@ -53,7 +54,7 @@ fn main() {
             .layout
             .offset
     };
-    let (din, clk, o0) = (sig("din"), sig("clk"), sig("o0"));
+    let (din, clk) = (sig("din"), sig("clk"));
 
     let din_u32: Vec<u32> = (0..lanes as u32).map(|l| l.wrapping_mul(2_654_435_761)).collect();
     let din_u128: Vec<u128> = din_u32.iter().map(|&v| v as u128).collect();
@@ -70,7 +71,7 @@ fn main() {
     eprintln!("GPU tick_many ...");
     let t = Instant::now();
     gpu.tick_many(steps);
-    let gpu_out = gpu.get_signal(off(o0));
+    gpu.synchronize();
     let gpu_secs = t.elapsed().as_secs_f64();
     eprintln!("GPU done");
 
@@ -79,14 +80,20 @@ fn main() {
     cpu.set_signal(din, &din_u128).unwrap();
     let t = Instant::now();
     cpu.tick_many(steps).unwrap();
-    let cpu_out: Vec<u32> = cpu.get_signal(o0).unwrap().iter().map(|&v| v as u32).collect();
     let cpu_secs = t.elapsed().as_secs_f64();
 
-    let ok = gpu_out == cpu_out;
+    for i in 0..width {
+        let signal = sig(&format!("o{i}"));
+        let actual = gpu.get_signal(off(signal));
+        let expected = cpu.get_signal(signal).unwrap();
+        assert_eq!(actual.len(), lanes);
+        for lane in 0..lanes {
+            assert_eq!(u128::from(actual[lane]), expected[lane], "o{i} lane {lane}");
+        }
+    }
     let mlc = |secs: f64| (lanes * steps) as f64 / secs / 1.0e6;
     println!(
-        "correctness: {}   CPU-SIMD {:.0} Mlc/s   GPU-interp {:.0} Mlc/s   ({:.2}x)",
-        if ok { "OK" } else { "MISMATCH" },
+        "Verified {width} outputs on {lanes} lanes. CPU-SIMD {:.0} Mlc/s   GPU-interp {:.0} Mlc/s   ({:.2}x)",
         mlc(cpu_secs),
         mlc(gpu_secs),
         cpu_secs / gpu_secs,

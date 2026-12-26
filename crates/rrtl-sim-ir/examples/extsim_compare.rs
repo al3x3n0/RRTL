@@ -5,14 +5,6 @@
 //!   batch (the axis they lack): the vector JIT × lanes × cores.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example extsim_compare -- [W D N lanes]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_core::{compile, lit_u, uint, Design, Expr, Signal};
     use rrtl_sim_ir::{jit::{JitSimulator, SimdJitSimulator}, lower_to_machine_program, lower_to_packed_program};
     use std::time::Instant;

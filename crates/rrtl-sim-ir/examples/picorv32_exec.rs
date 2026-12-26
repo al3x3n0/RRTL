@@ -5,18 +5,12 @@
 //! proving real fetch/decode/ALU/branch/store execution end to end.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example picorv32_exec
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
 
-    let path = std::env::args().nth(1).unwrap_or_else(|| "/tmp/picorv32.v".into());
+    let path = std::env::args().nth(1).unwrap_or_else(|| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/sv/picorv32.v").into()
+    });
     let src = std::fs::read_to_string(&path).expect("read picorv32.v");
     let imported = import_sv(&src, Some("picorv32")).expect("import_sv");
     let compiled = rrtl_core::compile(&imported.design).expect("compile");
@@ -93,13 +87,33 @@ fn run() {
     )
     .expect("assemble prog_loop");
 
+    // A backwards JAL uses a signed, concatenated immediate. A zero-extended
+    // jump leaves the test program before it can store its result.
+    let prog_jump = rrtl_riscv_asm::assemble(
+        "
+        li   x1, 0
+        li   x2, 4
+    loop:
+        addi x1, x1, 3
+        addi x2, x2, -1
+        beq  x2, x0, done
+        j    loop
+    done:
+        sw   x1, 0x48(x0)
+    spin:
+        j    spin
+        ",
+    )
+    .expect("assemble prog_jump");
+
     let mut all_ok = true;
     all_ok &= run_program(&machine, &io, &trace_sigs, &prog_alu, 0x40, 48, "(7+5)<<2");
     all_ok &= run_program(&machine, &io, &trace_sigs, &prog_loop, 0x44, 55, "sum 1..10 (branch loop)");
-    println!("{}", if all_ok { "ALL [PASS]" } else { "SOME [FAIL]" });
+    all_ok &= run_program(&machine, &io, &trace_sigs, &prog_jump, 0x48, 12, "backward jump");
+    assert!(all_ok, "PicoRV32 program check failed");
+    println!("ALL [PASS]");
 }
 
-#[cfg(feature = "jit")]
 struct Io {
     clk: usize,
     resetn: usize,
@@ -112,7 +126,6 @@ struct Io {
     trap: usize,
 }
 
-#[cfg(feature = "jit")]
 fn run_program(
     machine: &rrtl_sim_ir::PackedMachineProgram,
     io: &Io,
@@ -164,9 +177,9 @@ fn run_program(
                     mem[widx] = w;
                 }
                 if addr == expect_addr {
-                    let pass = wdata == expect_val;
+                    let pass = wstrb == 0xf && wdata == expect_val;
                     println!(
-                        "  {label}: mem[0x{addr:x}] <= {wdata} (want {expect_val})  =>  {}",
+                        "  {label}: mem[0x{addr:x}] <= {wdata}, strobes 0x{wstrb:x} (want {expect_val}, 0xf)  =>  {}",
                         if pass { "[PASS]" } else { "[FAIL]" }
                     );
                     return pass;

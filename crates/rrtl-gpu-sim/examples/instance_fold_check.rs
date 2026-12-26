@@ -64,7 +64,7 @@ fn main() {
     // correctness at a small lane count
     {
         let base = 64usize;
-        let mut naive = InterpGpuSimulator::new(&nprog, base).unwrap();
+        let naive = InterpGpuSimulator::new(&nprog, base).unwrap();
         naive.set_signal(toff("clk"), &vec![1u32; base]);
         for i in 0..insts { naive.set_signal(toff(&format!("din{i}")), &(0..base).map(|l| din_at(i,l)).collect::<Vec<_>>()); }
         naive.tick_many(8); naive.synchronize();
@@ -73,15 +73,20 @@ fn main() {
         folded.set_port("din", 0, &(0..folded.total_lanes()).map(|lane| din_at(lane/base, lane%base)).collect::<Vec<_>>()).unwrap();
         folded.tick_many(8); folded.synchronize();
         let fo = folded.get_port("o", 0).unwrap();
-        let mut ok = true;
-        for i in 0..insts { if naive.get_signal(toff(&format!("o{i}"))) != fo[i*base..(i+1)*base] { ok = false; } }
-        println!("  correctness (naive Top vs folded M, base=64): [{}]", if ok {"OK"} else {"MISMATCH"});
+        for i in 0..insts {
+            assert_eq!(
+                naive.get_signal(toff(&format!("o{i}"))),
+                fo[i * base..(i + 1) * base],
+                "folded output mismatch at instance {i}"
+            );
+        }
+        println!("  correctness (naive Top vs folded M, base=64) [OK]");
     }
 
     println!("  base_lanes |  naive (NxL)   |  folded (1 x N*L)  |  speedup");
     for &base in &[64usize, 256, 1024, 4096] {
         let work = (insts * base * steps) as f64 / 1.0e6;
-        let mut naive = InterpGpuSimulator::new(&nprog, base).unwrap();
+        let naive = InterpGpuSimulator::new(&nprog, base).unwrap();
         naive.set_signal(toff("clk"), &vec![1u32; base]);
         for i in 0..insts { naive.set_signal(toff(&format!("din{i}")), &(0..base).map(|l| din_at(i,l)).collect::<Vec<_>>()); }
         naive.tick_many(8); naive.synchronize();

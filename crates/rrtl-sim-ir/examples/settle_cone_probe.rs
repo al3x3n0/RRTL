@@ -5,14 +5,6 @@
 //! measures the comb-instr count of the full design vs the output cone.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example settle_cone_probe -- bench/sv/picorv32.v picorv32
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::{cone_of_influence, lower_to_machine_program, lower_to_packed_program, slice_present, PackedMachineProgram, PackedSignalKind};
     use rrtl_sv_frontend::import_sv;
 

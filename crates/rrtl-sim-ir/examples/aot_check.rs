@@ -2,14 +2,6 @@
 //! cpu.sv: same stimulus, compare outputs every cycle (bit-exact), then time both.
 //! Build: cargo run --release --features "jit aot" -p rrtl-sim-ir --example aot_check
 fn main() {
-    #[cfg(not(all(feature = "jit", feature = "aot")))]
-    println!("build with --features \"jit aot\"");
-    #[cfg(all(feature = "jit", feature = "aot"))]
-    run();
-}
-
-#[cfg(all(feature = "jit", feature = "aot"))]
-fn run() {
     use rrtl_sim_ir::{aot::AotSimulator, jit::JitSimulator, lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
     use std::time::Instant;
@@ -53,7 +45,7 @@ fn run() {
             break;
         }
     }
-    println!("  correctness (AOT vs JIT): [{}]", if ok { "OK" } else { "FAIL" });
+    assert!(ok, "AOT and JIT results diverged");
 
     // throughput (steady NOP stream)
     let n = 2_000_000usize;

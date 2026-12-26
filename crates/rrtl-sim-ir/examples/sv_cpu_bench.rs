@@ -4,14 +4,6 @@
 //! The same cpu.sv is run through Verilator by bench/sv/run.sh for the headline.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example sv_cpu_bench -- [N]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::{jit::JitSimulator, lower_to_machine_program, lower_to_packed_program, SimdCpuSimulator};
     use rrtl_sv_frontend::import_sv;
     use std::time::Instant;
@@ -63,7 +55,7 @@ fn run() {
             break;
         }
     }
-    println!("  correctness (JIT vs SIMD-interp): [{}]", if ok { "OK" } else { "MISMATCH" });
+    assert!(ok, "CPU trace diverged between JIT and SIMD interpreter");
 
     // ---- throughput: scalar JIT, per-cycle instruction stream ----
     jit.set_signal(i_rst, 0);

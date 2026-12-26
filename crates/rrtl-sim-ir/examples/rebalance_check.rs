@@ -5,14 +5,6 @@
 //! is latency-bound on the comb mux spine; a wash means it is op-count-bound.
 //! Build: cargo run --release --features "jit aot" -p rrtl-sim-ir --example rebalance_check -- [N]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit (optionally aot)");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program, rebalance_mux_chains_program, PackedBlock, PackedInstrKind, PackedMachineProgram};
     use rrtl_sv_frontend::import_sv;
     use std::time::Instant;
