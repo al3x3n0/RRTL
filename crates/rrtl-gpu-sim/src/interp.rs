@@ -1,20 +1,10 @@
-//! Design-as-data interpreter encoding for the GPU batch simulator.
+//! Design-as-data interpreter for batched RTL simulation.
 //!
-//! The existing GPU path codegens a straight-line WGSL kernel per design, so
-//! shader size scales with (worse than) design size — a 642-signal design
-//! generates a 115 MB shader that hangs the Metal compiler. This module encodes
-//! the packed machine program into compact data buffers that a single
-//! fixed-size interpreter kernel executes, so shader size is O(1) regardless of
-//! design size (and because every lane runs the identical instruction stream,
-//! control flow is uniform across the workgroup — zero divergence).
-//!
-//! [`InterpProgram::encode`] produces the buffers; [`InterpRunner`] is a CPU
-//! reference interpreter of those buffers used to validate the encoding and pin
-//! the exact opcode semantics before they are transliterated into WGSL.
-//!
-//! Scope: signals and memory data up to 32 bits (one limb), no resets, no
-//! `Concat`. Anything else is rejected by `encode`. Memories (RAM / register
-//! files) are supported.
+//! [`InterpProgram::encode`] represents a design as records for a fixed GPU
+//! kernel. [`InterpRunner`] executes the records on the CPU for differential
+//! testing. Both implement concatenation, registers, resets and memories.
+//! The CPU reference and GPU kernel handle values up to 128 bits. The memory
+//! encoding accepts one 32-bit word per entry.
 
 use rrtl_ir::{Diagnostic, ErrorReport};
 use rrtl_sim_ir::{
@@ -94,22 +84,6 @@ pub const OP_AOI22: u32 = 36;
 /// From `Not(And(Or(a,b), Or(c,d)))`. c and d live in `aux` (see [`OP_AOI22`]).
 pub const OP_OAI22: u32 = 37;
 
-/// Fused-cone macro-op (the automatic superoptimizer's output). Evaluates a
-/// sub-DAG of simple ops in local registers, writing only the root to the value
-/// buffer — so single-use intermediates never round-trip the (global) value
-/// buffer. Record: `[OP_MACRO, dst, root_width, aux_off, n_sub, 0]`. `aux` holds
-/// `n_sub` 6-word sub-ops `[sub_op, sub_width, ra, rb, rc, imm]`, in topo order;
-/// sub-op `i` writes local reg `i`; the root is reg `n_sub-1`. An operand
-/// `ra/rb/rc` with bit 31 set is a LOCAL register `(r & MACRO_LOCAL_MASK)`, else
-/// a value-buffer id; `imm` carries Slice-lsb / Sext-src-width / Lt-sign-width.
-pub const OP_MACRO: u32 = 38;
-/// Bit 31 of a macro operand ref: set = local register, clear = value-buffer id.
-pub const MACRO_LOCAL: u32 = 0x8000_0000;
-pub const MACRO_LOCAL_MASK: u32 = 0x7fff_ffff;
-/// Max sub-ops per macro (= the interpreter's local register-file size). Larger
-/// cones split across multiple macros.
-pub const MACRO_MAX_SUB: usize = 256;
-
 /// Sentinel reset id (no reset) in an [`OP_CAPTURE_REG`] record's `b` field.
 pub const NO_RESET: u32 = u32::MAX;
 
@@ -142,6 +116,9 @@ pub struct InterpProgram {
     pub value_offsets_base: usize,
     pub total_signal_words: usize,
     pub total_memory_words: usize,
+    /// Sparse (word offset, value) pairs replicated across lanes at power-on.
+    pub initial_signals: Vec<(usize, u32)>,
+    pub initial_memories: Vec<(usize, u32)>,
     pub blocks: [Vec<u32>; 4],
     /// Side data for variable-size operands: Concat operand lists
     /// (`[value_id, width]` pairs) and reset entries
@@ -179,9 +156,8 @@ impl InterpProgram {
         Self::encode_opts(machine, true)
     }
 
-    /// Encode with explicit control over multiply-add fusion. Fusion assumes SSA
-    /// value ids, so it must be disabled when encoding a slot-allocated program
-    /// (where ids are reused across non-overlapping lifetimes).
+    /// Request fused arithmetic and gate operations. Fusion is disabled within
+    /// blocks that reuse temporary slots, where operand lifetimes cannot be extended.
     pub fn encode_opts(machine: &PackedMachineProgram, fuse: bool) -> Result<Self, ErrorReport> {
         let source = &machine.source;
         for memory in &source.memories {
@@ -240,6 +216,8 @@ impl InterpProgram {
             value_offsets_base,
             total_signal_words: source.total_signal_words,
             total_memory_words: source.total_memory_words_per_lane,
+            initial_signals: source.initial_signal_words().collect(),
+            initial_memories: source.initial_memory_words().collect(),
             blocks,
             aux,
         })
@@ -338,13 +316,8 @@ fn encode_block(
     is_async_reset: bool,
     fuse: bool,
 ) -> Result<Vec<u32>, ErrorReport> {
-    // Pre-pass: width of every value produced in this block, for ops that need a
-    // source operand's width (Sext, signed Lt).
     let n = block_value_count(block);
-    let mut value_width = vec![0u32; n];
-    for instr in block.packets.iter().flat_map(|p| p.instrs.iter()) {
-        value_width[instr.dst.0] = instr.ty.width;
-    }
+    let fuse = fuse && !block.reuses_value_ids();
 
     // Fusion pre-pass: fold a two-operand op whose inner operand is a matching
     // single-use op into one fused superoperator, so the inner result never
@@ -494,11 +467,15 @@ fn encode_block(
         }
     }
 
+    // A slot can hold a different type in a later packet. Each use needs
+    // the width of the most recent definition at that point in the stream.
+    let mut value_width = vec![0u32; n];
     let mut out = Vec::new();
     for packet in &block.packets {
         for instr in &packet.instrs {
             let dst = instr.dst.0 as u32;
             let width = instr.ty.width;
+            value_width[instr.dst.0] = width;
             if skip.contains(&instr.dst.0) {
                 continue; // inner op fused into a following outer op
             }
@@ -642,188 +619,6 @@ fn push_record(out: &mut Vec<u32>, op: u32, field1: u32, width: u32, a: u32, b: 
     out.extend_from_slice(&[op, field1, width, a, b, c]);
 }
 
-/// Simple ops a macro-op can absorb (operands are value refs / per-op immediate;
-/// no `aux`-list, no memory/effect). The automatic fused-superoptimizer's vocabulary.
-fn macro_simple(op: u32) -> bool {
-    matches!(
-        op,
-        OP_NOT | OP_AND | OP_OR | OP_XOR | OP_ADD | OP_SUB | OP_MUL | OP_EQ | OP_NE
-            | OP_LT_U | OP_LT_S | OP_MUX | OP_SLICE | OP_ZEXT | OP_SEXT | OP_TRUNC | OP_CAST
-    )
-}
-
-/// Does this op produce a value (write the value buffer at `field1`)?
-fn produces_value(op: u32) -> bool {
-    !matches!(op, OP_STORE_SIGNAL | OP_CAPTURE_REG | OP_ASYNC_RESET | OP_MEM_WRITE)
-}
-
-/// For a simple op record `[op, dst, w, a, b, c]`: its operand VALUE-IDS (refs
-/// that read the value buffer) and its per-op immediate (Slice lsb / Sext src-w /
-/// Lt sign-w). Padded operand slots are `None`.
-fn simple_operands(op: u32, a: u32, b: u32, c: u32) -> ([Option<u32>; 3], u32) {
-    match op {
-        OP_NOT | OP_ZEXT | OP_TRUNC | OP_CAST => ([Some(a), None, None], 0),
-        OP_SLICE => ([Some(a), None, None], b),  // b = lsb
-        OP_SEXT => ([Some(a), None, None], c),   // c = src width
-        OP_MUX => ([Some(a), Some(b), Some(c)], 0),
-        OP_LT_S => ([Some(a), Some(b), None], c), // c = sign width
-        _ => ([Some(a), Some(b), None], 0),       // AND/OR/XOR/ADD/SUB/MUL/EQ/NE/LT_U
-    }
-}
-
-/// Every value-id READ by a record (for use-counting, so a value read by any
-/// record — incl. effects and `aux`-list ops like Concat — is never inlined).
-fn record_reads(op: u32, a: u32, b: u32, c: u32, aux: &[u32]) -> Vec<u32> {
-    match op {
-        OP_LIT | OP_SIGNAL | OP_ASYNC_RESET => vec![],
-        OP_MEM_READ | OP_STORE_SIGNAL | OP_CAPTURE_REG => vec![a],
-        OP_MEM_WRITE => vec![a, b, c],
-        OP_CONCAT => (0..b).map(|k| aux[(a + k * 2) as usize]).collect(),
-        _ if macro_simple(op) => {
-            let (ops, _) = simple_operands(op, a, b, c);
-            ops.iter().flatten().copied().collect()
-        }
-        // menu-fused / 4-operand cells (only if fusing a menu-encoded stream):
-        _ => vec![a, b, c],
-    }
-}
-
-/// Post-pass that fuses maximal cones of single-use simple ops into `OP_MACRO`
-/// records, so single-use intermediates are kept in macro-local registers
-/// instead of round-tripping the (global) value buffer — the automatic
-/// fused-superoperator. Run on a `fuse=false` (menu-off) encoding. Bit-identical;
-/// reduces the value-buffer-writing record count (the GPU/interp traffic bound).
-pub fn fuse_macros(program: &InterpProgram) -> InterpProgram {
-    use std::collections::HashMap;
-    let mut out = program.clone();
-    let mut aux = program.aux.clone();
-    for bi in 0..4 {
-        let recs = program.blocks[bi].clone();
-        let nrec = recs.len() / RECORD_WORDS;
-        let get = |r: usize, f: usize| recs[r * RECORD_WORDS + f];
-
-        // value-id -> producing record (simple ops only; for inlining/recursion).
-        let mut producer: HashMap<u32, usize> = HashMap::new();
-        for r in 0..nrec {
-            let op = get(r, 0);
-            if macro_simple(op) && produces_value(op) {
-                producer.insert(get(r, 1), r);
-            }
-        }
-        // use-count over every value read by any record, plus the op of the sole
-        // consumer (valid when use_count==1).
-        let mut use_count: HashMap<u32, u32> = HashMap::new();
-        let mut consumer_op: HashMap<u32, u32> = HashMap::new();
-        for r in 0..nrec {
-            let op = get(r, 0);
-            for id in record_reads(op, get(r, 3), get(r, 4), get(r, 5), &aux) {
-                *use_count.entry(id).or_default() += 1;
-                consumer_op.insert(id, op);
-            }
-        }
-        // inlinable: a simple op whose value is used exactly once AND whose sole
-        // consumer is itself a simple op (so it can absorb it). Multi-use values,
-        // and single-use values feeding an effect / aux-list op, stay as records.
-        let inlinable = |dst: u32| -> bool {
-            producer.contains_key(&dst)
-                && use_count.get(&dst).copied().unwrap_or(0) == 1
-                && consumer_op.get(&dst).copied().map(macro_simple).unwrap_or(false)
-        };
-
-        let mut new_recs: Vec<u32> = Vec::with_capacity(recs.len());
-        // root record index -> (dst, width, aux_off, n_sub) of its emitted macro.
-        let mut macros: HashMap<usize, (u32, u32, u32, u32)> = HashMap::new();
-        // record indices inlined into some macro (skip when copying through).
-        let mut inlined: std::collections::HashSet<usize> = Default::default();
-
-        // First pass: decide macro roots = simple ops that are NOT inlinable, and
-        // build each macro by inlining its single-use simple-op operand cones.
-        for r in 0..nrec {
-            let op = get(r, 0);
-            if !(macro_simple(op) && produces_value(op)) || inlinable(get(r, 1)) {
-                continue;
-            }
-            // Build the macro cone rooted at record r.
-            let mut sub: Vec<[u32; 6]> = Vec::new();
-            let mut reg_of: HashMap<u32, u32> = HashMap::new();
-            let mut local_inlined: Vec<usize> = Vec::new();
-            // returns an operand ref for value-id `v` (LOCAL reg if inlined, else value-id).
-            fn inline_val(
-                v: u32,
-                producer: &HashMap<u32, usize>,
-                inlinable: &dyn Fn(u32) -> bool,
-                recs: &[u32],
-                sub: &mut Vec<[u32; 6]>,
-                reg_of: &mut HashMap<u32, u32>,
-                local_inlined: &mut Vec<usize>,
-            ) -> u32 {
-                if let Some(&reg) = reg_of.get(&v) {
-                    return MACRO_LOCAL | reg;
-                }
-                // Cap macro size (the interp uses a fixed local register file); a
-                // larger cone splits — the un-inlined operand stays a normal record
-                // (safe: use_count==1, so it is produced exactly once).
-                if !inlinable(v) || sub.len() >= MACRO_MAX_SUB - 1 {
-                    return v; // external leaf
-                }
-                let rr = producer[&v];
-                let g = |f: usize| recs[rr * RECORD_WORDS + f];
-                let (op, w, a, b, c) = (g(0), g(2), g(3), g(4), g(5));
-                let (ops, imm) = simple_operands(op, a, b, c);
-                let mut refs = [0u32; 3];
-                for (i, o) in ops.iter().enumerate() {
-                    refs[i] = match o {
-                        Some(id) => inline_val(*id, producer, inlinable, recs, sub, reg_of, local_inlined),
-                        None => 0,
-                    };
-                }
-                sub.push([op, w, refs[0], refs[1], refs[2], imm]);
-                let reg = (sub.len() - 1) as u32;
-                reg_of.insert(v, reg);
-                local_inlined.push(rr);
-                MACRO_LOCAL | reg
-            }
-            // Inline the root's operands, then push the root sub-op last.
-            let (op, w, a, b, c) = (get(r, 0), get(r, 2), get(r, 3), get(r, 4), get(r, 5));
-            let (ops, imm) = simple_operands(op, a, b, c);
-            let mut refs = [0u32; 3];
-            for (i, o) in ops.iter().enumerate() {
-                refs[i] = match o {
-                    Some(id) => inline_val(*id, &producer, &inlinable, &recs, &mut sub, &mut reg_of, &mut local_inlined),
-                    None => 0,
-                };
-            }
-            sub.push([op, w, refs[0], refs[1], refs[2], imm]);
-            // Only worth a macro if it actually absorbed ≥1 intermediate.
-            if sub.len() < 2 {
-                continue;
-            }
-            let aux_off = aux.len() as u32;
-            for s in &sub {
-                aux.extend_from_slice(s);
-            }
-            macros.insert(r, (get(r, 1), w, aux_off, sub.len() as u32));
-            for &ri in &local_inlined {
-                inlined.insert(ri);
-            }
-        }
-
-        // Second pass: emit records in order, replacing macro roots and skipping
-        // inlined intermediates.
-        for r in 0..nrec {
-            if let Some(&(dst, w, aux_off, n)) = macros.get(&r) {
-                push_record(&mut new_recs, OP_MACRO, dst, w, aux_off, n, 0);
-            } else if !inlined.contains(&r) {
-                let s = r * RECORD_WORDS;
-                new_recs.extend_from_slice(&recs[s..s + RECORD_WORDS]);
-            }
-        }
-        out.blocks[bi] = new_recs;
-    }
-    out.aux = aux;
-    out
-}
-
 fn mask128(width: u32) -> u128 {
     if width == 0 {
         0
@@ -847,14 +642,28 @@ pub struct InterpRunner {
     captured_offsets: Vec<(usize, usize)>,
 }
 
+pub(crate) fn broadcast_initial(
+    words: usize,
+    lanes: usize,
+    initial: impl IntoIterator<Item = (usize, u32)>,
+) -> Vec<u32> {
+    let mut buffer = vec![0; words * lanes];
+    for (offset, word) in initial {
+        buffer[offset * lanes..(offset + 1) * lanes].fill(word);
+    }
+    buffer
+}
+
 impl InterpRunner {
     pub fn new(program: InterpProgram, lanes: usize) -> Self {
-        let storage = vec![0u32; program.total_signal_words * lanes];
+        assert!(lanes > 0, "an interpreter needs at least one lane");
+        assert!(program.max_limbs <= 4, "InterpRunner supports values up to 128 bits");
+        let storage = broadcast_initial(program.total_signal_words, lanes, program.initial_signals.iter().copied());
         let values = vec![0u32; program.num_values * program.max_limbs * lanes];
         let reg_next = storage.clone();
-        let memories = vec![0u32; program.total_memory_words * lanes];
+        let memories = broadcast_initial(program.total_memory_words, lanes, program.initial_memories.iter().copied());
         let captured_offsets = program.captured_offsets();
-        Self {
+        let mut runner = Self {
             program,
             lanes,
             storage,
@@ -862,10 +671,13 @@ impl InterpRunner {
             reg_next,
             memories,
             captured_offsets,
-        }
+        };
+        runner.eval_combinational();
+        runner
     }
 
     pub fn set_signal(&mut self, offset: usize, lane_values: &[u32]) {
+        assert!(lane_values.len() <= self.lanes, "too many lane values");
         for (lane, &value) in lane_values.iter().enumerate() {
             self.storage[offset * self.lanes + lane] = value;
         }
@@ -891,6 +703,8 @@ impl InterpRunner {
 
     /// Sets a multi-limb signal (`limbs` words at `offset`) from per-lane values.
     pub fn set_signal_wide(&mut self, offset: usize, limbs: usize, lane_values: &[u128]) {
+        assert!(lane_values.len() <= self.lanes, "too many lane values");
+        assert!(limbs <= 4, "wide access supports up to 128 bits");
         for (lane, &value) in lane_values.iter().enumerate() {
             for l in 0..limbs {
                 self.storage[(offset + l) * self.lanes + lane] = (value >> (32 * l)) as u32;
@@ -900,6 +714,7 @@ impl InterpRunner {
 
     /// Reads a multi-limb signal (`limbs` words at `offset`) as per-lane values.
     pub fn get_signal_wide(&self, offset: usize, limbs: usize) -> Vec<u128> {
+        assert!(limbs <= 4, "wide access supports up to 128 bits");
         (0..self.lanes)
             .map(|lane| {
                 let mut v = 0u128;
@@ -965,9 +780,6 @@ impl InterpRunner {
         let lanes = *lanes;
         let aux = &program.aux;
         let recs = program.block(stream);
-        // One reusable macro register file (dense, no per-macro allocation/zeroing —
-        // topo order writes reg `i` before any sub-op reads it).
-        let mut macro_regs = vec![0u128; MACRO_MAX_SUB];
         for record in recs.chunks_exact(RECORD_WORDS) {
             let (op, field1, width) = (record[0], record[1] as usize, record[2]);
             let (a, b, c) = (record[3], record[4], record[5]);
@@ -1128,56 +940,6 @@ impl InterpRunner {
                         }
                         continue;
                     }
-                    OP_MACRO => {
-                        // a = aux offset, b = #sub-ops; evaluate the sub-DAG into
-                        // local regs (no value-buffer round-trip), return the root.
-                        let aux_off = a as usize;
-                        let n = b as usize;
-                        for i in 0..n {
-                            let so = aux_off + i * 6;
-                            let (sop, sw) = (aux[so], aux[so + 1]);
-                            let (ra, rb, rc, imm) = (aux[so + 2], aux[so + 3], aux[so + 4], aux[so + 5]);
-                            let sm = mask128(sw);
-                            // inline reads (no closure → no persistent borrow of macro_regs).
-                            let va = if ra & MACRO_LOCAL != 0 { macro_regs[(ra & MACRO_LOCAL_MASK) as usize] } else { read(ra) };
-                            let vb = if rb & MACRO_LOCAL != 0 { macro_regs[(rb & MACRO_LOCAL_MASK) as usize] } else { read(rb) };
-                            let vc = if rc & MACRO_LOCAL != 0 { macro_regs[(rc & MACRO_LOCAL_MASK) as usize] } else { read(rc) };
-                            macro_regs[i] = match sop {
-                                OP_NOT => !va & sm,
-                                OP_AND => va & vb & sm,
-                                OP_OR => (va | vb) & sm,
-                                OP_XOR => (va ^ vb) & sm,
-                                OP_ADD => va.wrapping_add(vb) & sm,
-                                OP_SUB => va.wrapping_sub(vb) & sm,
-                                OP_MUL => va.wrapping_mul(vb) & sm,
-                                OP_EQ => u128::from(va == vb),
-                                OP_NE => u128::from(va != vb),
-                                OP_LT_U => u128::from(va < vb),
-                                OP_LT_S => {
-                                    let sign = 1u128 << (imm - 1);
-                                    let (ls, rs) = (va & sign != 0, vb & sign != 0);
-                                    u128::from(if ls != rs { ls } else { va < vb })
-                                }
-                                OP_MUX => {
-                                    if va & 1 != 0 {
-                                        vb
-                                    } else {
-                                        vc
-                                    }
-                                }
-                                OP_SLICE => (va >> imm) & sm,
-                                OP_ZEXT | OP_TRUNC | OP_CAST => va & sm,
-                                OP_SEXT => {
-                                    let srcm = mask128(imm);
-                                    let sign = 1u128 << (imm - 1);
-                                    let x = va & srcm;
-                                    (if x & sign != 0 { x | !srcm } else { x }) & sm
-                                }
-                                _ => 0,
-                            };
-                        }
-                        macro_regs[n.saturating_sub(1)]
-                    }
                     _ => unreachable!("unknown interp opcode {op}"),
                 };
                 let base = field1 * ml;
@@ -1231,7 +993,7 @@ fn run_block(begin: u32, end: u32, lanes: u32, lane: u32, ml: u32) {
 
 fn run_block1(begin: u32, end: u32, lanes: u32, lane: u32) {
   var r = begin;
-  var regs: array<u32, 256>;  // macro-op local register file (reused per macro)
+
   loop {
     if (r >= end) { break; }
     let base = r * 6u;
@@ -1327,48 +1089,7 @@ fn run_block1(begin: u32, end: u32, lanes: u32, lane: u32) {
         }
         is_effect = true;
       }
-      case 38u: {
-        // OP_MACRO: a = aux offset, b = #sub-ops. Evaluate the sub-DAG into local
-        // regs (no value-buffer round-trip), result = root reg.
-        let n = b;
-        for (var i = 0u; i < n; i = i + 1u) {
-          let so = a + i * 6u;
-          let sop = aux[so];
-          let sm = mask_of(aux[so + 1u]);
-          let ra = aux[so + 2u]; let rb = aux[so + 3u]; let rc = aux[so + 4u]; let imm = aux[so + 5u];
-          let va = select(vget(ra, lanes, lane), regs[ra & 0x7fffffffu], (ra & 0x80000000u) != 0u);
-          let vb = select(vget(rb, lanes, lane), regs[rb & 0x7fffffffu], (rb & 0x80000000u) != 0u);
-          let vc = select(vget(rc, lanes, lane), regs[rc & 0x7fffffffu], (rc & 0x80000000u) != 0u);
-          var rv = 0u;
-          switch sop {
-            case 2u: { rv = (~va) & sm; }
-            case 3u: { rv = (va & vb) & sm; }
-            case 4u: { rv = (va | vb) & sm; }
-            case 5u: { rv = (va ^ vb) & sm; }
-            case 6u: { rv = (va + vb) & sm; }
-            case 7u: { rv = (va - vb) & sm; }
-            case 8u: { rv = (va * vb) & sm; }
-            case 9u: { rv = select(0u, 1u, va == vb); }
-            case 10u: { rv = select(0u, 1u, va != vb); }
-            case 11u: { rv = select(0u, 1u, va < vb); }
-            case 12u: {
-              let sgn = 1u << (imm - 1u);
-              let ls = (va & sgn) != 0u; let rs = (vb & sgn) != 0u;
-              if (ls != rs) { rv = select(0u, 1u, ls); } else { rv = select(0u, 1u, va < vb); }
-            }
-            case 13u: { rv = select(vc, vb, (va & 1u) != 0u); }
-            case 14u: { rv = (va >> imm) & sm; }
-            case 15u, 17u, 18u: { rv = va & sm; }
-            case 16u: {
-              let srcm = mask_of(imm); let sgn = 1u << (imm - 1u); let x = va & srcm;
-              if ((x & sgn) != 0u) { rv = (x | ~srcm) & sm; } else { rv = x & sm; }
-            }
-            default: {}
-          }
-          regs[i] = rv;
-        }
-        res = regs[n - 1u];
-      }
+
       default: {}
     }
     if (!is_effect) { values[f1 * lanes + lane] = res; }
@@ -1781,6 +1502,8 @@ pub struct InterpGpuSimulator {
     lanes: usize,
     total_signal_words: usize,
     total_memory_words: usize,
+    initial_signals: Vec<(usize, u32)>,
+    initial_memories: Vec<(usize, u32)>,
     workgroup_size: u32,
 }
 
@@ -1807,6 +1530,9 @@ impl InterpGpuSimulator {
         lanes: usize,
         workgroup_size: u32,
     ) -> Result<Self, ErrorReport> {
+        if lanes == 0 || u32::try_from(lanes).is_err() || workgroup_size == 0 {
+            return Err(interp_error("lanes and workgroup size must be nonzero u32 values"));
+        }
         if program.max_limbs > 4 {
             return Err(interp_error(
                 "GPU interpreter kernel supports values up to 128 bits (4 limbs)",
@@ -1888,15 +1614,16 @@ impl InterpGpuSimulator {
 
         let sig_words = program.total_signal_words * lanes;
         let value_words = program.total_value_words * lanes;
-        let zeros_sig = vec![0u32; sig_words];
-        let sig_buffer = storage("interp-sig", sig_words, Some(&zeros_sig));
-        let reg_next_buffer = storage("interp-reg-next", sig_words, Some(&zeros_sig));
+        let signals = broadcast_initial(program.total_signal_words, lanes, program.initial_signals.iter().copied());
+        let sig_buffer = storage("interp-sig", sig_words, Some(&signals));
+        let reg_next_buffer = storage("interp-reg-next", sig_words, Some(&signals));
         let values_buffer = storage("interp-values", value_words, Some(&vec![0u32; value_words]));
         let code_buffer = storage("interp-code", code.len(), Some(&code));
         let captured_buffer = storage("interp-captured", captured.len(), Some(&captured));
         let params_buffer = storage("interp-params", params.len(), Some(&params));
         let mem_words = program.total_memory_words * lanes;
-        let mem_buffer = storage("interp-mem", mem_words, Some(&vec![0u32; mem_words]));
+        let memories = broadcast_initial(program.total_memory_words, lanes, program.initial_memories.iter().copied());
+        let mem_buffer = storage("interp-mem", mem_words, Some(&memories));
         let aux_buffer = storage("interp-aux", program.aux.len(), Some(&program.aux));
 
         let sig_readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1958,7 +1685,7 @@ impl InterpGpuSimulator {
             entry_point: "interp_main",
         });
 
-        Ok(Self {
+        let sim = Self {
             device,
             queue,
             pipeline,
@@ -1970,28 +1697,33 @@ impl InterpGpuSimulator {
             lanes,
             total_signal_words: program.total_signal_words,
             total_memory_words: program.total_memory_words,
+            initial_signals: program.initial_signals.clone(),
+            initial_memories: program.initial_memories.clone(),
             workgroup_size,
-        })
+        };
+        // The zero-step shader pass settles outputs without a register commit.
+        sim.tick_many(0);
+        Ok(sim)
     }
 
-    /// Resets all signal/register state to zero. Only the persistent signal
-    /// buffer needs clearing — the value workspace and `reg_next` shadow are
-    /// fully rewritten before being read each cycle. Used to reuse one simulator
-    /// across independent lane tiles.
+    /// Restore the power-on state for an independent tile of lanes.
+    /// The workspace and reg_next shadow are rewritten on each cycle.
     pub fn reset(&self) {
-        let sig = vec![0u32; self.total_signal_words * self.lanes];
+        let sig = broadcast_initial(self.total_signal_words, self.lanes, self.initial_signals.iter().copied());
         if !sig.is_empty() {
             self.queue
                 .write_buffer(&self.sig_buffer, 0, bytemuck::cast_slice(&sig));
         }
-        let mem = vec![0u32; self.total_memory_words * self.lanes];
+        let mem = broadcast_initial(self.total_memory_words, self.lanes, self.initial_memories.iter().copied());
         if !mem.is_empty() {
             self.queue
                 .write_buffer(&self.mem_buffer, 0, bytemuck::cast_slice(&mem));
         }
+        self.tick_many(0);
     }
 
     pub fn set_signal(&self, offset: usize, lane_values: &[u32]) {
+        assert!(lane_values.len() <= self.lanes, "too many lane values");
         // Storage is WordMajor, so a signal's lanes are contiguous at offset*lanes.
         self.queue.write_buffer(
             &self.sig_buffer,
@@ -2018,8 +1750,9 @@ impl InterpGpuSimulator {
     }
 
     pub fn tick_many(&self, steps: usize) {
+        let steps = u32::try_from(steps).expect("too many GPU steps in one dispatch");
         self.queue
-            .write_buffer(&self.params_buffer, 3 * 4, bytemuck::cast_slice(&[steps as u32]));
+            .write_buffer(&self.params_buffer, 3 * 4, bytemuck::cast_slice(&[steps]));
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("interp-tick") });
@@ -2074,6 +1807,90 @@ mod tests {
     use rrtl_core::{compile, lit_u, mux, uint, Design};
     use rrtl_sim_ir::{lower_to_packed_program, SimdCpuSimulator};
 
+    #[test]
+    fn reused_slots_keep_current_operand_widths() {
+        use rrtl_ir::{sext, sint};
+        let mut design = Design::new();
+        let mut m = design.module("Slots");
+        let a = m.input("a", sint(4));
+        let b = m.input("b", sint(12));
+        let x = m.output("x", sint(32));
+        let y = m.output("y", sint(32));
+        m.assign(x, sext(a, 32));
+        m.assign(y, x.value() + sext(b, 32));
+        let program = lower_to_packed_program(&compile(&design).unwrap(), "Slots").unwrap();
+        let offset = |sig| program.signals[program.signal_index(sig).unwrap()].layout.offset;
+        let machine = lower_to_machine_program(&program);
+        let (compact, stats) = rrtl_sim_ir::slot_allocate_program(&machine);
+        assert!(stats.slots_after < stats.slots_before);
+        let mut cpu = SimdCpuSimulator::new(program.clone(), 2).unwrap();
+        cpu.set_signal(a, &[8, 7]).unwrap();
+        cpu.set_signal(b, &[4095, 2047]).unwrap();
+        cpu.eval_combinational().unwrap();
+        for fuse in [false, true] {
+            let code = InterpProgram::encode_opts(&compact, fuse).unwrap();
+            let mut runner = InterpRunner::new(code, 2);
+            runner.set_signal(offset(a), &[8, 7]);
+            runner.set_signal(offset(b), &[4095, 2047]);
+            runner.eval_combinational();
+            for signal in [x, y] {
+                assert_eq!(
+                    runner.get_signal_wide(offset(signal), 1),
+                    cpu.get_signal(signal).unwrap(),
+                    "fuse={fuse}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_lane_write_cannot_change_an_adjacent_signal() {
+        let mut design = Design::new();
+        let mut m = design.module("Bounds");
+        m.input("a", uint(8));
+        m.input("b", uint(8));
+        let program = lower_to_packed_program(&compile(&design).unwrap(), "Bounds").unwrap();
+        let mut runner = InterpRunner::new(InterpProgram::encode_design(&program).unwrap(), 2);
+        runner.set_signal(1, &[7, 9]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runner.set_signal(0, &[1, 2, 3]);
+        }));
+        assert_eq!(runner.get_signal(1), [7, 9]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn initialized_words_are_replicated_and_survive_encoding() {
+        let mut design = Design::new();
+        let mut m = design.module("Init");
+        let clk = m.input("clk", uint(1));
+        let addr = m.input("addr", uint(1));
+        let reg = m.reg("reg", uint(72));
+        let mem = m.mem("mem", 1, uint(8), 2);
+        let data = m.output("data", uint(8));
+        let value = (1u128 << 70) + (1 << 36) + 35;
+        m.clock(reg, clk);
+        m.next(reg, reg + lit_u(1, 72));
+        m.initial(reg, value as i128);
+        m.mem_init(mem, 0, 29);
+        m.mem_init(mem, 1, 81);
+        let read = m.mem_read(mem, addr);
+        m.assign(data, read);
+        let program = lower_to_packed_program(&compile(&design).unwrap(), "Init").unwrap();
+        let offset = |sig| program.signals[program.signal_index(sig).unwrap()].layout.offset;
+        let machine = lower_to_machine_program(&program);
+        for fuse in [false, true] {
+            let code = InterpProgram::encode_opts(&machine, fuse).unwrap();
+            let mut runner = InterpRunner::new(code, 3);
+            assert_eq!(runner.get_signal_wide(offset(reg), 3), [value; 3]);
+            assert_eq!(runner.get_signal(offset(data)), [29; 3]);
+            runner.set_signal(offset(addr), &[0, 1, 0]);
+            runner.tick_many(2);
+            assert_eq!(runner.get_signal_wide(offset(reg), 3), [value + 2; 3]);
+            assert_eq!(runner.get_signal(offset(data)), [29, 81, 29]);
+        }
+    }
+
     /// Builds a design exercising the v1 op set (mul/add registers + a small
     /// mux/eq FSM-ish output), encodes it, and asserts the reference interpreter
     /// is bit-identical to SimdCpuSimulator over several cycles and lanes.
@@ -2126,7 +1943,7 @@ mod tests {
             cpu.set_signal(din, &din_u128).unwrap();
 
             runner.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
 
             let r_acc = runner.get_signal(offset(acc_out));
             let c_acc: Vec<u32> = cpu.get_signal(acc_out).unwrap().iter().map(|&v| v as u32).collect();
@@ -2278,7 +2095,7 @@ mod tests {
             cpu.set_signal(din64, &w64).unwrap();
 
             runner.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
 
             for s in [sum_o, aoi_o] {
                 let r: Vec<u32> = runner.get_signal(off(s));
@@ -2353,7 +2170,7 @@ mod tests {
                 cpu.set_signal(s, &v).unwrap();
             }
             runner.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             for name in ["nand", "nor", "xnor", "msub", "xor3", "orand"] {
                 let h = handle(&format!("{name}_o"));
                 let r = runner.get_signal(off(h));
@@ -2409,7 +2226,7 @@ mod tests {
                 cpu.set_signal(s, &v.iter().map(|&x| x as u128).collect::<Vec<_>>()).unwrap();
             }
             runner.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             for name in ["aoi", "oai", "nand", "plainor"] {
                 let h = handle(&format!("{name}_o"));
                 let r = runner.get_signal(off(h));
@@ -2478,7 +2295,7 @@ mod tests {
                 cpu.set_signal(s, &v).unwrap();
             }
             runner.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             for name in ["aoi22", "oai22", "aoi21", "nand"] {
                 let hh = h(&format!("{name}_o"));
                 let r = runner.get_signal(off(hh));
@@ -2553,7 +2370,7 @@ mod tests {
         cpu.set_signal(a, &av.iter().map(|&x| x as u128).collect::<Vec<_>>()).unwrap();
         cpu.set_signal(b, &bv.iter().map(|&x| x as u128).collect::<Vec<_>>()).unwrap();
         runner.tick();
-        cpu.tick();
+        cpu.tick().unwrap();
         let r = runner.get_signal(off(o));
         let c: Vec<u32> = cpu.get_signal(o).unwrap().iter().map(|&v| v as u32).collect();
         assert_eq!(r, c);
@@ -2591,7 +2408,7 @@ mod tests {
         runner.set_signal(off(clk), &vec![1u32; lanes]);
         cpu.set_signal(clk, &vec![1u128; lanes]).unwrap();
 
-        let mut set = |runner: &mut InterpRunner, cpu: &mut SimdCpuSimulator, s: rrtl_ir::Signal, vals: [u32; 3]| {
+        let set = |runner: &mut InterpRunner, cpu: &mut SimdCpuSimulator, s: rrtl_ir::Signal, vals: [u32; 3]| {
             runner.set_signal(off(s), &vals);
             cpu.set_signal(s, &vals.iter().map(|&x| x as u128).collect::<Vec<_>>()).unwrap();
         };
@@ -2608,7 +2425,7 @@ mod tests {
             set(&mut runner, &mut cpu, rstn, *rn);
             set(&mut runner, &mut cpu, din, *d);
             runner.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             for (sig, name) in [(oqs, "qs"), (oqa, "qa")] {
                 let rr = runner.get_signal(off(sig));
                 let cc: Vec<u32> = cpu.get_signal(sig).unwrap().iter().map(|&v| v as u32).collect();
@@ -2655,7 +2472,7 @@ mod tests {
             runner.set_signal_wide(off(din), 2, &din_v);
             cpu.set_signal(din, &din_v).unwrap();
             runner.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             let r = runner.get_signal_wide(off(o), 2);
             let c = cpu.get_signal(o).unwrap();
             assert_eq!(r, c, "mismatch at cycle {cycle}");
@@ -2692,7 +2509,7 @@ mod tests {
         runner.set_signal(off(clk), &vec![1u32; lanes]);
         cpu.set_signal(clk, &vec![1u128; lanes]).unwrap();
 
-        let mut set = |runner: &mut InterpRunner, cpu: &mut SimdCpuSimulator, s: rrtl_ir::Signal, base: u32| {
+        let set = |runner: &mut InterpRunner, cpu: &mut SimdCpuSimulator, s: rrtl_ir::Signal, base: u32| {
             let v: Vec<u32> = (0..lanes as u32).map(|l| base.wrapping_add(l * 5) & 0xffff).collect();
             runner.set_signal(off(s), &v);
             cpu.set_signal(s, &v.iter().map(|&x| x as u128).collect::<Vec<_>>()).unwrap();
@@ -2714,7 +2531,7 @@ mod tests {
             set(&mut runner, &mut cpu, wdata, wd);
             set(&mut runner, &mut cpu, raddr, ra);
             runner.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             let r = runner.get_signal(off(rdata));
             let c: Vec<u32> = cpu.get_signal(rdata).unwrap().iter().map(|&v| v as u32).collect();
             assert_eq!(r, c, "rdata mismatch at cycle {cycle}");

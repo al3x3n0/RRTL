@@ -18,13 +18,13 @@ use rrtl_ir::{
 use rrtl_sim_ir::{
     analyze_backend_affinity, analyze_simd_suitability,
     build_replay_autotune_candidate_set_with_affinity, final_limb_mask, limbs,
-    lower_to_packed_program, replay_trace_autotune_with_initial_state,
+    lower_to_packed_program, replay_trace_autotune,
     BackendAffinityRecommendation, BackendAffinityReport, EncodedTraceReplayPlan,
     EncodedTraceReplayWorkload, PackedProgram, PackedSimulator, ReplayAutotuneOptions,
     ReplayAutotunePrunedCandidateReport, ReplayAutotuneReport, ReplayCheckMode, ReplayLaneMode,
     ReplayOptions, ReplaySimdStats, ReplayTimingReport, SimBackend, SimBackendInstance,
     SimBackendKind, SimBackendOptions, SimdSuitabilityRecommendation, SimdSuitabilityReport,
-    SingleLaneMachineSimulator, ThreadedReplayInitialState, ThreadedReplayOptions,
+    SingleLaneMachineSimulator, ThreadedReplayOptions,
     ThreadedReplayReport, ThreadedReplayRunner, ThreadedReplayWorkerOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -202,7 +202,6 @@ pub enum PyrtlBenchBackendKind {
     Scalar,
     PackedCpu,
     SimdCpu,
-    JitCpu,
 }
 
 impl PyrtlBenchBackendKind {
@@ -211,7 +210,6 @@ impl PyrtlBenchBackendKind {
             Self::Scalar => "scalar",
             Self::PackedCpu => "packed-cpu",
             Self::SimdCpu => "simd-cpu",
-            Self::JitCpu => "jit-cpu",
         }
     }
 
@@ -220,7 +218,6 @@ impl PyrtlBenchBackendKind {
             Self::Scalar => SimBackendKind::Scalar,
             Self::PackedCpu => SimBackendKind::PackedCpu,
             Self::SimdCpu => SimBackendKind::SimdCpu,
-            Self::JitCpu => SimBackendKind::JitCpu,
         }
     }
 }
@@ -1476,7 +1473,7 @@ pub fn bench_packed_trace(
     let setup_ns = setup_start.elapsed().as_nanos();
 
     for _ in 0..options.warmup {
-        let mut sim = packed_simulator(&imported, &program, options.lanes)?;
+        let mut sim = packed_simulator(&program, options.lanes)?;
         let mismatches = plan.replay_packed(&mut sim, options.lanes)?;
         if !mismatches.is_empty() {
             return Ok(empty_bench_packed_trace_report(
@@ -1487,7 +1484,7 @@ pub fn bench_packed_trace(
 
     let mut samples = Vec::with_capacity(options.repeat);
     for _ in 0..options.repeat {
-        let mut sim = packed_simulator(&imported, &program, options.lanes)?;
+        let mut sim = packed_simulator(&program, options.lanes)?;
         let start = Instant::now();
         let mismatches = plan.replay_packed(&mut sim, options.lanes)?;
         let elapsed = start.elapsed().as_nanos();
@@ -1546,7 +1543,7 @@ pub fn bench_single_trace(
     let setup_ns = setup_start.elapsed().as_nanos();
 
     for _ in 0..options.warmup {
-        let mut sim = single_lane_simulator(&imported, &program)?;
+        let mut sim = single_lane_simulator(&program)?;
         let mismatches = plan.replay_single(&mut sim)?;
         if !mismatches.is_empty() {
             return Ok(empty_bench_single_trace_report(
@@ -1557,7 +1554,7 @@ pub fn bench_single_trace(
 
     let mut samples = Vec::with_capacity(options.repeat);
     for _ in 0..options.repeat {
-        let mut sim = single_lane_simulator(&imported, &program)?;
+        let mut sim = single_lane_simulator(&program)?;
         let start = Instant::now();
         let mismatches = plan.replay_single(&mut sim)?;
         let elapsed = start.elapsed().as_nanos();
@@ -1630,7 +1627,6 @@ pub fn bench_backends_trace(
     let mut backend_reports = Vec::with_capacity(options.backends.len());
     for backend in &options.backends {
         backend_reports.push(bench_backend_trace(
-            &imported,
             &plan,
             &encoded_plan,
             &program,
@@ -1694,7 +1690,6 @@ pub fn bench_threaded_trace(
         analyze_backend_affinity(&program).map_err(|err| ImportError::new(format!("{err}")))?;
     let encoded_plan = plan.encoded(&program)?;
     let replay_workload = encoded_plan.workload();
-    let initial_state = threaded_initial_state(&imported)?;
 
     let explicit_layout = if options.workers.is_empty() {
         None
@@ -1746,7 +1741,7 @@ pub fn bench_threaded_trace(
 
     let autotune_report = if options.autotune {
         Some(
-            replay_trace_autotune_with_initial_state(
+            replay_trace_autotune(
                 &program,
                 &encoded_plan,
                 trace.lanes,
@@ -1765,7 +1760,6 @@ pub fn bench_threaded_trace(
                         None
                     },
                 },
-                &initial_state,
             )
             .map_err(|err| ImportError::new(format!("{err}")))?,
         )
@@ -1787,13 +1781,8 @@ pub fn bench_threaded_trace(
             .ok_or_else(|| ImportError::new("missing threaded worker layout"))?;
         (layout, "explicit-worker-layout".to_string())
     };
-    let mut runner = ThreadedReplayRunner::new_with_initial_state(
-        &program,
-        &encoded_plan,
-        &selected_layout,
-        &initial_state,
-    )
-    .map_err(|err| ImportError::new(format!("{err}")))?;
+    let mut runner = ThreadedReplayRunner::new(&program, &encoded_plan, &selected_layout)
+        .map_err(|err| ImportError::new(format!("{err}")))?;
     let setup_ns = setup_start.elapsed().as_nanos();
 
     for _ in 0..options.warmup {
@@ -1986,20 +1975,14 @@ fn profile_replay_threaded(
     let program = lower_to_packed_program(&compiled, &imported.top_name)
         .map_err(|err| ImportError::new(format!("{err}")))?;
     let encoded_plan = plan.encoded(&program)?;
-    let initial_state = threaded_initial_state(&imported)?;
     let setup_ns = setup_start.elapsed().as_nanos();
     let replay_options = ThreadedReplayOptions {
         workers,
         max_mismatches: 16,
     };
     let runner_start = Instant::now();
-    let mut runner = ThreadedReplayRunner::new_with_initial_state(
-        &program,
-        &encoded_plan,
-        &replay_options,
-        &initial_state,
-    )
-    .map_err(|err| ImportError::new(format!("{err}")))?;
+    let mut runner = ThreadedReplayRunner::new(&program, &encoded_plan, &replay_options)
+        .map_err(|err| ImportError::new(format!("{err}")))?;
     let runner_setup_ns = runner_start.elapsed().as_nanos();
 
     let mut last_replay = None;
@@ -2095,7 +2078,6 @@ fn profile_replay_gpu(
     let mut sim = gpu_simulator(
         &context.imported,
         &context.compiled,
-        &context.program,
         trace.lanes,
         gpu_options,
     )?;
@@ -2214,7 +2196,7 @@ fn profile_replay_backend(
     let encoded_plan = plan.encoded(&program)?;
     let setup_ns = setup_start.elapsed().as_nanos();
     let runner_start = Instant::now();
-    let mut sim = backend_simulator(&imported, &program, backend, lanes)?;
+    let mut sim = backend_simulator(&program, backend, lanes)?;
     let snapshot = sim.snapshot_storage();
     let runner_setup_ns = runner_start.elapsed().as_nanos();
 
@@ -2412,7 +2394,6 @@ fn parse_profile_backend(value: &str) -> Result<PyrtlBenchBackendKind, ImportErr
         "scalar" => Ok(PyrtlBenchBackendKind::Scalar),
         "packed-cpu" | "packed" => Ok(PyrtlBenchBackendKind::PackedCpu),
         "simd-cpu" | "simd" => Ok(PyrtlBenchBackendKind::SimdCpu),
-        "jit-cpu" | "jit" => Ok(PyrtlBenchBackendKind::JitCpu),
         other => Err(ImportError::new(format!(
             "unknown runtime profile backend `{other}`"
         ))),
@@ -2443,7 +2424,6 @@ fn parse_profile_worker_backend(value: &str) -> Result<SimBackendKind, ImportErr
         "scalar" => Ok(SimBackendKind::Scalar),
         "packed-cpu" | "packed" => Ok(SimBackendKind::PackedCpu),
         "simd-cpu" | "simd" => Ok(SimBackendKind::SimdCpu),
-        "jit-cpu" | "jit" => Ok(SimBackendKind::JitCpu),
         other => Err(ImportError::new(format!(
             "unknown runtime profile worker backend `{other}`"
         ))),
@@ -3225,7 +3205,6 @@ fn bench_gpu_trace_with_options(
     let mut sim = match gpu_simulator(
         &context.imported,
         &context.compiled,
-        &context.program,
         trace.lanes,
         gpu_options,
     ) {
@@ -3847,7 +3826,6 @@ fn threaded_layout_score(
             SimBackendKind::Scalar => scalar_layout_score(backend_affinity, simd_suitability),
             SimBackendKind::PackedCpu => packed_layout_score(backend_affinity, simd_suitability),
             SimBackendKind::SimdCpu => simd_layout_score(simd_suitability),
-            SimBackendKind::JitCpu => 40,
         };
         score += backend_score * worker.lanes as isize / total_lanes as isize;
     }
@@ -5281,7 +5259,6 @@ fn replay_gpu_trace_once(
 }
 
 fn bench_backend_trace(
-    imported: &ImportedDesign,
     plan: &TraceReplayPlan,
     encoded_plan: &EncodedTraceReplayPlan,
     program: &PackedProgram,
@@ -5295,7 +5272,7 @@ fn bench_backend_trace(
     };
 
     for _ in 0..options.warmup {
-        let mut sim = match backend_simulator(imported, program, backend, lanes) {
+        let mut sim = match backend_simulator(program, backend, lanes) {
             Ok(sim) => sim,
             Err(err) => {
                 return Ok(unavailable_backend_trace_report(backend, lanes, err));
@@ -5321,7 +5298,7 @@ fn bench_backend_trace(
     let mut replay_timing = ReplayTimingReport::default();
     let mut simd_stats = None;
     for _ in 0..options.repeat {
-        let mut sim = match backend_simulator(imported, program, backend, lanes) {
+        let mut sim = match backend_simulator(program, backend, lanes) {
             Ok(sim) => sim,
             Err(err) => {
                 return Ok(unavailable_backend_trace_report(backend, lanes, err));
@@ -5419,7 +5396,6 @@ fn backend_replay_options() -> ReplayOptions {
 }
 
 fn backend_simulator(
-    imported: &ImportedDesign,
     program: &PackedProgram,
     backend: PyrtlBenchBackendKind,
     lanes: usize,
@@ -5428,224 +5404,31 @@ fn backend_simulator(
         kind: backend.sim_kind(),
         lanes,
     };
-    let mut sim = SimBackendInstance::new(program.clone(), options)
-        .map_err(|err| ImportError::new(format!("{err}")))?;
-    initialize_backend_simulator(imported, &mut sim)?;
-    Ok(sim)
-}
-
-fn initialize_backend_simulator(
-    imported: &ImportedDesign,
-    sim: &mut SimBackendInstance,
-) -> Result<(), ImportError> {
-    let Some(module) = imported.design.ir().find_module(&imported.top_name) else {
-        return Err(ImportError::new(format!(
-            "module `{}` does not exist",
-            imported.top_name
-        )));
-    };
-
-    for initial in &module.initial_register_values {
-        sim.set_signals_replicated(&[(initial.signal, initial.value as u128)])
-            .map_err(|err| ImportError::new(format!("{err}")))?;
-    }
-
-    for signal in &module.signals {
-        let SignalKind::Mem { depth, .. } = signal.kind else {
-            continue;
-        };
-        let mut words = vec![0u128; depth];
-        let mut has_initial = false;
-        for initial in module
-            .initial_memory_values
-            .iter()
-            .filter(|initial| initial.mem == signal.handle)
-        {
-            if initial.addr < words.len() {
-                words[initial.addr] = initial.value as u128;
-                has_initial = true;
-            }
-        }
-        if has_initial {
-            sim.set_memory_replicated(signal.handle, &words)
-                .map_err(|err| ImportError::new(format!("{err}")))?;
-        }
-    }
-
-    sim.eval_combinational()
-        .map_err(|err| ImportError::new(format!("{err}")))?;
-    Ok(())
-}
-
-fn threaded_initial_state(
-    imported: &ImportedDesign,
-) -> Result<ThreadedReplayInitialState, ImportError> {
-    let Some(module) = imported.design.ir().find_module(&imported.top_name) else {
-        return Err(ImportError::new(format!(
-            "module `{}` does not exist",
-            imported.top_name
-        )));
-    };
-
-    let signals = module
-        .initial_register_values
-        .iter()
-        .map(|initial| (initial.signal, initial.value as u128))
-        .collect::<Vec<_>>();
-
-    let mut memories = Vec::new();
-    for signal in &module.signals {
-        let SignalKind::Mem { depth, .. } = signal.kind else {
-            continue;
-        };
-        let mut words = vec![0u128; depth];
-        let mut has_initial = false;
-        for initial in module
-            .initial_memory_values
-            .iter()
-            .filter(|initial| initial.mem == signal.handle)
-        {
-            if initial.addr < words.len() {
-                words[initial.addr] = initial.value as u128;
-                has_initial = true;
-            }
-        }
-        if has_initial {
-            memories.push((signal.handle, words));
-        }
-    }
-
-    Ok(ThreadedReplayInitialState { signals, memories })
+    SimBackendInstance::new(program.clone(), options)
+        .map_err(|err| ImportError::new(format!("{err}")))
 }
 
 fn packed_simulator(
-    imported: &ImportedDesign,
     program: &PackedProgram,
     lanes: usize,
 ) -> Result<PackedSimulator, ImportError> {
-    let mut sim = PackedSimulator::new(program.clone(), lanes)
-        .map_err(|err| ImportError::new(format!("{err}")))?;
-    initialize_packed_simulator(imported, &mut sim, lanes)?;
-    Ok(sim)
-}
-
-fn initialize_packed_simulator(
-    imported: &ImportedDesign,
-    sim: &mut PackedSimulator,
-    lanes: usize,
-) -> Result<(), ImportError> {
-    let Some(module) = imported.design.ir().find_module(&imported.top_name) else {
-        return Err(ImportError::new(format!(
-            "module `{}` does not exist",
-            imported.top_name
-        )));
-    };
-
-    for initial in &module.initial_register_values {
-        sim.set_signal(initial.signal, &vec![initial.value as u128; lanes])
-            .map_err(|err| ImportError::new(format!("{err}")))?;
-    }
-
-    for signal in &module.signals {
-        let SignalKind::Mem { depth, .. } = signal.kind else {
-            continue;
-        };
-        let mut words = vec![0u128; depth];
-        let mut has_initial = false;
-        for initial in module
-            .initial_memory_values
-            .iter()
-            .filter(|initial| initial.mem == signal.handle)
-        {
-            if initial.addr < words.len() {
-                words[initial.addr] = initial.value as u128;
-                has_initial = true;
-            }
-        }
-        if has_initial {
-            sim.set_memory(signal.handle, &vec![words; lanes])
-                .map_err(|err| ImportError::new(format!("{err}")))?;
-        }
-    }
-
-    sim.eval_combinational();
-    Ok(())
+    PackedSimulator::new(program.clone(), lanes)
+        .map_err(|err| ImportError::new(format!("{err}")))
 }
 
 fn gpu_simulator(
     imported: &ImportedDesign,
     compiled: &rrtl_core::CompiledDesign,
-    program: &PackedProgram,
     lanes: usize,
     options: GpuBatchOptions,
 ) -> Result<GpuBatchSimulator, ImportError> {
-    let mut sim = GpuBatchSimulator::new_from_compiled_with_options(
+    GpuBatchSimulator::new_from_compiled_with_options(
         compiled,
         &imported.top_name,
         lanes,
         options,
     )
-    .map_err(|err| ImportError::new(format!("{err}")))?;
-    initialize_gpu_simulator(imported, program, &mut sim, lanes)?;
-    Ok(sim)
-}
-
-fn initialize_gpu_simulator(
-    imported: &ImportedDesign,
-    program: &PackedProgram,
-    sim: &mut GpuBatchSimulator,
-    lanes: usize,
-) -> Result<(), ImportError> {
-    let Some(module) = imported.design.ir().find_module(&imported.top_name) else {
-        return Err(ImportError::new(format!(
-            "module `{}` does not exist",
-            imported.top_name
-        )));
-    };
-
-    for initial in &module.initial_register_values {
-        let width = packed_signal_width(program, initial.signal)?;
-        let limbs = u128_to_gpu_limbs(initial.value as u128, width);
-        sim.set_input_limbs(initial.signal, &vec![limbs; lanes])
-            .map_err(|err| ImportError::new(format!("{err}")))?;
-    }
-
-    for signal in &module.signals {
-        let SignalKind::Mem { depth, .. } = signal.kind else {
-            continue;
-        };
-        let memory = program
-            .memories
-            .iter()
-            .find(|memory| memory.source == signal.handle)
-            .ok_or_else(|| {
-                ImportError::new(format!(
-                    "memory signal {:?} is not part of the packed GPU program",
-                    signal.handle.id
-                ))
-            })?;
-        let mut words = vec![vec![0u32; memory.data_layout.limbs]; depth];
-        let mut has_initial = false;
-        for initial in module
-            .initial_memory_values
-            .iter()
-            .filter(|initial| initial.mem == signal.handle)
-        {
-            if initial.addr < words.len() {
-                words[initial.addr] =
-                    u128_to_gpu_limbs(initial.value as u128, memory.data_layout.width);
-                has_initial = true;
-            }
-        }
-        if has_initial {
-            sim.set_memory_limbs(signal.handle, &vec![words; lanes])
-                .map_err(|err| ImportError::new(format!("{err}")))?;
-        }
-    }
-
-    sim.eval_combinational()
-        .map_err(|err| ImportError::new(format!("{err}")))?;
-    Ok(())
+    .map_err(|err| ImportError::new(format!("{err}")))
 }
 
 fn packed_signal_width(program: &PackedProgram, signal: Signal) -> Result<u32, ImportError> {
@@ -5689,55 +5472,10 @@ fn mask_u128_local(width: u32) -> u128 {
 }
 
 fn single_lane_simulator(
-    imported: &ImportedDesign,
     program: &PackedProgram,
 ) -> Result<SingleLaneMachineSimulator, ImportError> {
-    let mut sim = SingleLaneMachineSimulator::new(program.clone())
-        .map_err(|err| ImportError::new(format!("{err}")))?;
-    initialize_single_lane_simulator(imported, &mut sim)?;
-    Ok(sim)
-}
-
-fn initialize_single_lane_simulator(
-    imported: &ImportedDesign,
-    sim: &mut SingleLaneMachineSimulator,
-) -> Result<(), ImportError> {
-    let Some(module) = imported.design.ir().find_module(&imported.top_name) else {
-        return Err(ImportError::new(format!(
-            "module `{}` does not exist",
-            imported.top_name
-        )));
-    };
-
-    for initial in &module.initial_register_values {
-        sim.set_signal(initial.signal, initial.value as u128)
-            .map_err(|err| ImportError::new(format!("{err}")))?;
-    }
-
-    for signal in &module.signals {
-        let SignalKind::Mem { depth, .. } = signal.kind else {
-            continue;
-        };
-        let mut words = vec![0u128; depth];
-        let mut has_initial = false;
-        for initial in module
-            .initial_memory_values
-            .iter()
-            .filter(|initial| initial.mem == signal.handle)
-        {
-            if initial.addr < words.len() {
-                words[initial.addr] = initial.value as u128;
-                has_initial = true;
-            }
-        }
-        if has_initial {
-            sim.set_memory(signal.handle, &words)
-                .map_err(|err| ImportError::new(format!("{err}")))?;
-        }
-    }
-
-    sim.eval_combinational();
-    Ok(())
+    SingleLaneMachineSimulator::new(program.clone())
+        .map_err(|err| ImportError::new(format!("{err}")))
 }
 
 struct TraceReplayPlan<'a> {

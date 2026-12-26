@@ -1628,7 +1628,6 @@ fn parse_threaded_worker(
         "scalar" => SimBackendKind::Scalar,
         "packed" | "packed-cpu" => SimBackendKind::PackedCpu,
         "simd" | "simd-cpu" => SimBackendKind::SimdCpu,
-        "jit" | "jit-cpu" => SimBackendKind::JitCpu,
         other => return Err(format!("unknown worker backend `{other}`").into()),
     };
     let lanes = lanes.parse::<usize>()?;
@@ -1857,7 +1856,6 @@ fn parse_backend_list(
             "scalar" => PyrtlBenchBackendKind::Scalar,
             "packed" | "packed-cpu" => PyrtlBenchBackendKind::PackedCpu,
             "simd" | "simd-cpu" => PyrtlBenchBackendKind::SimdCpu,
-            "jit" | "jit-cpu" => PyrtlBenchBackendKind::JitCpu,
             other => return Err(format!("unknown backend `{other}`").into()),
         };
         if !backends.contains(&backend) {
@@ -1873,7 +1871,7 @@ fn parse_backend_list(
 fn usage(out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
-        "usage: pyrtl2rrtl <check|sv|json> <export.pyrtl.json>\n       pyrtl2rrtl compare <export.pyrtl.json> <trace.json>\n       pyrtl2rrtl bench-trace <export.pyrtl.json> <trace.json> [--repeat N] [--warmup N]\n       pyrtl2rrtl bench-packed-trace <export.pyrtl.json> <trace.json> [--repeat N] [--warmup N] [--lanes N]\n       pyrtl2rrtl bench-single-trace <export.pyrtl.json> <trace.json> [--repeat N] [--warmup N]\n       pyrtl2rrtl bench-backends <export.pyrtl.json> <trace.json> [--backend scalar,packed-cpu,simd-cpu,jit-cpu] [--repeat N] [--warmup N] [--lanes N]\n       pyrtl2rrtl bench-threaded-trace <export.pyrtl.json> <lane-trace.json> [--repeat N] [--warmup N] [--max-workers N] [--plan-first] [--planner-calibration calibration.json] [--autotune|--no-autotune] [--no-autotune-prune] [--worker scalar:N|packed-cpu:N|simd-cpu:N|jit-cpu:N]\n       pyrtl2rrtl plan-backends <export.pyrtl.json> <lane-trace.json> [--max-workers N] [--no-autotune-prune] [--planner-calibration calibration.json]\n       pyrtl2rrtl bench-gpu-trace <export.pyrtl.json> <lane-trace.json> [--repeat N] [--warmup N] [--workgroup-size N] [--memory-layout lane-major|word-major] [--max-mismatches N] [--host-loop] [--reuse-temporaries] [--plan-first] [--planner-calibration calibration.json]\n       pyrtl2rrtl bench-gpu-options <export.pyrtl.json> <lane-trace.json> [--repeat N] [--warmup N] [--max-mismatches N] [--host-loop] [--planner-calibration calibration.json]\n       pyrtl2rrtl bench-gpu-combined <export.pyrtl.json> <lane-trace.json> [--repeat N] [--warmup N] [--max-mismatches N] [--host-loop] [--planner-calibration calibration.json]\n       pyrtl2rrtl bench-profile-replay <export.pyrtl.json> <trace.json> <lane-trace.json> <runtime_profile.json> [--repeat N] [--warmup N] [--lanes N]\n       pyrtl2rrtl surrogate <validate-manifest|export-dataset|validate|inspect-instrumentation|emit-events|emit-instrumented-events|inspect-events|validate-events|shadow-events|policy-events|run-fast-events|plan-model-fast|run-model-fast|run-gemm|run-gemm-batch|policy-gemm-batch|run-fast-gemm|plan-runtime-gemm|plan-runtime-events|attach-runtime-gemm|attach-runtime-events|inspect-runtime-attachment> ..."
+        "usage: pyrtl2rrtl <check|sv|json> <export.pyrtl.json>\n       pyrtl2rrtl compare <export.pyrtl.json> <trace.json>\n       pyrtl2rrtl bench-trace <export.pyrtl.json> <trace.json> [--repeat N] [--warmup N]\n       pyrtl2rrtl bench-packed-trace <export.pyrtl.json> <trace.json> [--repeat N] [--warmup N] [--lanes N]\n       pyrtl2rrtl bench-single-trace <export.pyrtl.json> <trace.json> [--repeat N] [--warmup N]\n       pyrtl2rrtl bench-backends <export.pyrtl.json> <trace.json> [--backend scalar,packed-cpu,simd-cpu] [--repeat N] [--warmup N] [--lanes N]\n       pyrtl2rrtl bench-threaded-trace <export.pyrtl.json> <lane-trace.json> [--repeat N] [--warmup N] [--max-workers N] [--plan-first] [--planner-calibration calibration.json] [--autotune|--no-autotune] [--no-autotune-prune] [--worker scalar:N|packed-cpu:N|simd-cpu:N]\n       pyrtl2rrtl plan-backends <export.pyrtl.json> <lane-trace.json> [--max-workers N] [--no-autotune-prune] [--planner-calibration calibration.json]\n       pyrtl2rrtl bench-gpu-trace <export.pyrtl.json> <lane-trace.json> [--repeat N] [--warmup N] [--workgroup-size N] [--memory-layout lane-major|word-major] [--max-mismatches N] [--host-loop] [--reuse-temporaries] [--plan-first] [--planner-calibration calibration.json]\n       pyrtl2rrtl bench-gpu-options <export.pyrtl.json> <lane-trace.json> [--repeat N] [--warmup N] [--max-mismatches N] [--host-loop] [--planner-calibration calibration.json]\n       pyrtl2rrtl bench-gpu-combined <export.pyrtl.json> <lane-trace.json> [--repeat N] [--warmup N] [--max-mismatches N] [--host-loop] [--planner-calibration calibration.json]\n       pyrtl2rrtl bench-profile-replay <export.pyrtl.json> <trace.json> <lane-trace.json> <runtime_profile.json> [--repeat N] [--warmup N] [--lanes N]\n       pyrtl2rrtl surrogate <validate-manifest|export-dataset|validate|inspect-instrumentation|emit-events|emit-instrumented-events|inspect-events|validate-events|shadow-events|policy-events|run-fast-events|plan-model-fast|run-model-fast|run-gemm|run-gemm-batch|policy-gemm-batch|run-fast-gemm|plan-runtime-gemm|plan-runtime-events|attach-runtime-gemm|attach-runtime-events|inspect-runtime-attachment> ..."
     )
 }
 
@@ -1925,6 +1923,19 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("missing selected backend details"));
+    }
+
+    #[test]
+    fn replay_rejects_unimplemented_jit_selectors_at_parse_time() {
+        for name in ["jit-cpu", "jit"] {
+            assert!(parse_backend_list(&format!("simd-cpu,{name}")).is_err());
+            assert!(parse_threaded_worker(&format!("{name}:1")).is_err());
+            assert!(runtime_profile_workers(&[RuntimeProfileWorker {
+                backend: name.to_string(),
+                lanes: 1,
+            }])
+            .is_err());
+        }
     }
 
     #[test]

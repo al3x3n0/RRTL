@@ -415,30 +415,42 @@ pub fn eval_expr(
     comb_def: &HashMap<usize, &PackedExpr>,
     leaves: &HashMap<usize, u128>,
 ) -> u128 {
+    // A reference to a shared wire can appear once per replicated bit.
+    // Evaluate each definition at most once for this input assignment.
+    eval_cached(e, comb_def, &mut leaves.clone())
+}
+
+fn eval_cached(
+    e: &PackedExpr,
+    comb_def: &HashMap<usize, &PackedExpr>,
+    values: &mut HashMap<usize, u128>,
+) -> u128 {
     use PackedExprKind::*;
     let w = e.ty.width;
     let v = match &e.kind {
         Lit(words) => lit128(words),
         Signal(s) => {
-            if let Some(v) = leaves.get(s) {
+            if let Some(v) = values.get(s) {
                 *v
             } else if let Some(def) = comb_def.get(s) {
-                eval_expr(def, comb_def, leaves)
+                let value = eval_cached(def, comb_def, values);
+                values.insert(*s, value);
+                value
             } else {
                 0
             }
         }
-        Not(a) => !eval_expr(a, comb_def, leaves),
-        And(a, b) => eval_expr(a, comb_def, leaves) & eval_expr(b, comb_def, leaves),
-        Or(a, b) => eval_expr(a, comb_def, leaves) | eval_expr(b, comb_def, leaves),
-        Xor(a, b) => eval_expr(a, comb_def, leaves) ^ eval_expr(b, comb_def, leaves),
-        Add(a, b) => eval_expr(a, comb_def, leaves).wrapping_add(eval_expr(b, comb_def, leaves)),
-        Sub(a, b) => eval_expr(a, comb_def, leaves).wrapping_sub(eval_expr(b, comb_def, leaves)),
-        Mul(a, b) => eval_expr(a, comb_def, leaves).wrapping_mul(eval_expr(b, comb_def, leaves)),
-        Eq(a, b) => (eval_expr(a, comb_def, leaves) == eval_expr(b, comb_def, leaves)) as u128,
-        Ne(a, b) => (eval_expr(a, comb_def, leaves) != eval_expr(b, comb_def, leaves)) as u128,
+        Not(a) => !eval_cached(a, comb_def, values),
+        And(a, b) => eval_cached(a, comb_def, values) & eval_cached(b, comb_def, values),
+        Or(a, b) => eval_cached(a, comb_def, values) | eval_cached(b, comb_def, values),
+        Xor(a, b) => eval_cached(a, comb_def, values) ^ eval_cached(b, comb_def, values),
+        Add(a, b) => eval_cached(a, comb_def, values).wrapping_add(eval_cached(b, comb_def, values)),
+        Sub(a, b) => eval_cached(a, comb_def, values).wrapping_sub(eval_cached(b, comb_def, values)),
+        Mul(a, b) => eval_cached(a, comb_def, values).wrapping_mul(eval_cached(b, comb_def, values)),
+        Eq(a, b) => (eval_cached(a, comb_def, values) == eval_cached(b, comb_def, values)) as u128,
+        Ne(a, b) => (eval_cached(a, comb_def, values) != eval_cached(b, comb_def, values)) as u128,
         Lt { lhs, rhs, signed } => {
-            let (l, r) = (eval_expr(lhs, comb_def, leaves), eval_expr(rhs, comb_def, leaves));
+            let (l, r) = (eval_cached(lhs, comb_def, values), eval_cached(rhs, comb_def, values));
             let res = if *signed {
                 let lw = lhs.ty.width;
                 let rw = rhs.ty.width;
@@ -453,17 +465,17 @@ pub fn eval_expr(
             res as u128
         }
         Mux { cond, then_expr, else_expr } => {
-            if eval_expr(cond, comb_def, leaves) & 1 != 0 {
-                eval_expr(then_expr, comb_def, leaves)
+            if eval_cached(cond, comb_def, values) & 1 != 0 {
+                eval_cached(then_expr, comb_def, values)
             } else {
-                eval_expr(else_expr, comb_def, leaves)
+                eval_cached(else_expr, comb_def, values)
             }
         }
-        Slice { expr, lsb } => eval_expr(expr, comb_def, leaves) >> lsb,
-        Zext(a) | Trunc(a) | Cast(a) => eval_expr(a, comb_def, leaves),
+        Slice { expr, lsb } => eval_cached(expr, comb_def, values) >> lsb,
+        Zext(a) | Trunc(a) | Cast(a) => eval_cached(a, comb_def, values),
         Sext(a) => {
             let aw = a.ty.width;
-            let x = eval_expr(a, comb_def, leaves) & mask128(aw);
+            let x = eval_cached(a, comb_def, values) & mask128(aw);
             let s = 128 - aw;
             (((x << s) as i128) >> s) as u128
         }
@@ -471,7 +483,7 @@ pub fn eval_expr(
             let mut acc = 0u128;
             let mut off = 0u32;
             for p in parts.iter().rev() {
-                acc |= (eval_expr(p, comb_def, leaves) & mask128(p.ty.width)) << off;
+                acc |= (eval_cached(p, comb_def, values) & mask128(p.ty.width)) << off;
                 off += p.ty.width;
             }
             acc

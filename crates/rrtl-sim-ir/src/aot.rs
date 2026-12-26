@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use crate::native::{clock_bits, post_tick_settle_mask, trivial_output_aliases};
 use crate::{
     PackedBlock, PackedEffect, PackedInstr, PackedInstrKind, PackedMachineProgram, PackedReset,
     PackedSignalKind,
@@ -394,6 +395,8 @@ impl<'a> Gen<'a> {
         // always write (single-clock / non-tick_clocked emission).
         mem_gate: Option<&HashMap<usize, u32>>,
     ) -> Result<(), ErrorReport> {
+        let unique = block.ssa_form();
+        let block = unique.as_ref();
         let mut vw: HashMap<usize, u32> = HashMap::new();
         let pv = |a: &crate::PackedValueId| format!("{}{}", prefix, a.0);
         // Control-flow recovery: sink single-use mux-arm cones into real if/else so
@@ -435,7 +438,7 @@ impl<'a> Gen<'a> {
                         let dw = self.widths[*dst];
                         if capture_to_temp {
                             let nv = match reset {
-                                Some(r) => format!("({}) ? {} : {}", self.reset_asserted(r), self.reset_val(r, dw), pv(value)),
+                                Some(r) => format!("({}) ? {} : {}", self.reset_asserted(r, sig_local), self.reset_val(r, dw), pv(value)),
                                 None => pv(value),
                             };
                             writeln!(code, "    next_{} = (({}){}){};", dst, ctype(dw), nv, mask_suffix(dw)).ok();
@@ -447,7 +450,7 @@ impl<'a> Gen<'a> {
                             writeln!(
                                 code,
                                 "    {} = ({})((({}) ? {} : {}){});",
-                                self.sig_lval(*dst), stype(dw), self.reset_asserted(r),
+                                self.sig_lval(*dst), stype(dw), self.reset_asserted(r, sig_local),
                                 self.reset_val(r, dw), self.sig_read(*dst), mask_suffix(dw)
                             ).ok();
                             sig_local.remove(dst);
@@ -583,8 +586,11 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn reset_asserted(&self, r: &PackedReset) -> String {
-        let bit = format!("({} & 1)", self.sig_read(r.signal));
+    fn reset_asserted(&self, r: &PackedReset, locals: &HashMap<usize, String>) -> String {
+        // A child reset port can be driven by a local that the fused tick
+        // never writes back to the state buffer.
+        let signal = locals.get(&r.signal).cloned().unwrap_or_else(|| self.sig_read(r.signal));
+        let bit = format!("({signal} & 1)");
         match r.polarity {
             ResetPolarity::ActiveHigh => format!("({} != 0)", bit),
             ResetPolarity::ActiveLow => format!("({} == 0)", bit),
@@ -596,59 +602,13 @@ impl<'a> Gen<'a> {
     }
 }
 
-/// Output ports whose sole comb driver is a trivial copy of a register/input
-/// (see jit.rs); these are refreshed at commit so reading them needs no settle.
-fn trivial_output_aliases(machine: &PackedMachineProgram) -> Vec<(usize, usize)> {
-    let source = &machine.source;
-    let kind = |i: usize| source.signals.get(i).map(|s| s.kind);
-    let stable = |i: usize| matches!(kind(i), Some(PackedSignalKind::Reg) | Some(PackedSignalKind::Input));
-    let mut store_count: HashMap<usize, usize> = HashMap::new();
-    let mut alias: HashMap<usize, usize> = HashMap::new();
-    for block in [&machine.streams.async_reset_comb, &machine.streams.comb] {
-        let mut copy_src: HashMap<usize, usize> = HashMap::new();
-        for packet in &block.packets {
-            for instr in &packet.instrs {
-                if let PackedInstrKind::Signal(s) = instr.kind {
-                    copy_src.insert(instr.dst.0, s);
-                }
-            }
-        }
-        for packet in &block.packets {
-            for effect in &packet.effects {
-                if let PackedEffect::StoreSignal { dst, value } = effect {
-                    *store_count.entry(*dst).or_default() += 1;
-                    if kind(*dst) == Some(PackedSignalKind::Output) {
-                        if let Some(&s) = copy_src.get(&value.0) {
-                            if stable(s) {
-                                alias.insert(*dst, s);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    alias.into_iter().filter(|(d, _)| store_count.get(d) == Some(&1)).collect()
-}
-
 /// Generate the full C source for `machine`.
 pub fn generate_c(machine: &PackedMachineProgram) -> Result<String, ErrorReport> {
     let source = &machine.source;
-    for s in &source.signals {
-        if s.layout.width > 128 {
-            return Err(aot_err(format!("AOT supports signals ≤128 bits; `{}` is {}", s.name, s.layout.width)));
-        }
-    }
+    crate::validate_single_lane_widths(source, machine)?;
     let widths: Vec<u32> = source.signals.iter().map(|s| s.layout.width).collect();
-    let mut mem_depth = Vec::new();
-    let mut mem_width = Vec::new();
-    for m in &source.memories {
-        if m.data_layout.width > 128 {
-            return Err(aot_err(format!("AOT supports memory ≤128 bits; `{}`", m.name)));
-        }
-        mem_depth.push(m.depth);
-        mem_width.push(m.data_layout.width);
-    }
+    let mem_depth = source.memories.iter().map(|m| m.depth).collect();
+    let mem_width = source.memories.iter().map(|m| m.data_layout.width).collect();
     let layout = build_layout(machine);
     let g = Gen { widths: &widths, layout: &layout, mem_depth, mem_width };
 
@@ -723,8 +683,8 @@ pub fn generate_c(machine: &PackedMachineProgram) -> Result<String, ErrorReport>
     // tick_clocked(state, mask): one cycle gating register commits by clock — a
     // clocked register commits only if its clock's bit in `mask` is set, else
     // holds (the compiled-engine multi-clock primitive; mirrors the JIT). Memory
-    // writes are not yet clock-gated (register domains only).
-    let clock_bit = clock_bit_assignment(machine);
+    // writes use the clock of the writing port.
+    let clock_bit = clock_bits(machine)?;
     let reg_clock_bit: HashMap<usize, u32> = machine
         .source
         .reg_clocks
@@ -761,21 +721,6 @@ pub fn generate_c(machine: &PackedMachineProgram) -> Result<String, ErrorReport>
     Ok(code)
 }
 
-/// Deterministic clock-signal-index → mask-bit assignment (sorted, ≤64 clocks),
-/// shared by codegen and the `AotSimulator` wrapper so the bits agree.
-fn clock_bit_assignment(machine: &PackedMachineProgram) -> HashMap<usize, u32> {
-    let mut ids: Vec<usize> = machine
-        .source
-        .reg_clocks
-        .values()
-        .chain(machine.source.mem_clocks.values())
-        .copied()
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids.iter().take(64).enumerate().map(|(i, &c)| (c, i as u32)).collect()
-}
-
 /// An AOT-compiled single-lane simulator: same state layout and API as the JIT.
 pub struct AotSimulator {
     _lib: libloading::Library,
@@ -791,6 +736,8 @@ pub struct AotSimulator {
     full_dirty: bool,
     /// Output ports need at least the cheap obs-settle before observation.
     obs_dirty: bool,
+    host_dirty: bool,
+    has_async_reset: bool,
     needs_settle: Vec<bool>,
     /// Signal is an output port → covered by the cheap `settle_obs`.
     is_output: Vec<bool>,
@@ -805,39 +752,16 @@ pub struct AotSimulator {
 impl AotSimulator {
     /// Generate C, compile it with `$CC` (default `clang`) at `-O3`, load it.
     pub fn compile(machine: &PackedMachineProgram) -> Result<Self, ErrorReport> {
-        Self::build(machine, &[], "")
+        Self::build(machine, &[])
     }
 
-    /// Compile with extra clang flags (e.g. PGO instrumentation/use); `suffix`
-    /// distinguishes the temp lib so several variants of the same design coexist.
-    fn build(machine: &PackedMachineProgram, extra: &[String], suffix: &str) -> Result<Self, ErrorReport> {
+    fn build(machine: &PackedMachineProgram, extra: &[String]) -> Result<Self, ErrorReport> {
         let c = generate_c(machine)?;
         let num_signals = machine.source.signals.len();
         let widths: Vec<u32> = machine.source.signals.iter().map(|s| s.layout.width).collect();
         let layout = build_layout(machine);
 
-        // unique-ish temp paths from the program's structure (no Date/random in tests)
-        let stamp = format!("{:x}", fxhash(c.as_bytes()));
-        let dir = std::env::temp_dir();
-        let cpath = dir.join(format!("rrtl_aot_{stamp}.c"));
-        let libname = format!("librrtl_aot_{stamp}{suffix}.{}", dylib_ext());
-        let libpath = dir.join(&libname);
-        std::fs::write(&cpath, &c).map_err(|e| aot_err(format!("write C: {e}")))?;
-
-        let cc = std::env::var("CC").unwrap_or_else(|_| "clang".into());
-        let mut cmd = std::process::Command::new(&cc);
-        cmd.arg("-O3");
-        cmd.args(extra);
-        cmd.args(["-shared", "-fPIC", "-o"]).arg(&libpath).arg(&cpath);
-        let out = cmd.output().map_err(|e| aot_err(format!("spawn {cc}: {e}")))?;
-        if !out.status.success() {
-            return Err(aot_err(format!(
-                "{cc} -O3 failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )));
-        }
-        let lib = unsafe { libloading::Library::new(&libpath) }
-            .map_err(|e| aot_err(format!("dlopen: {e}")))?;
+        let lib = crate::native::compile_c(&c, extra)?;
         let tick_many_fn = unsafe {
             let sym: libloading::Symbol<extern "C" fn(*mut u8, i64)> =
                 lib.get(b"tick_many").map_err(|e| aot_err(format!("sym tick_many: {e}")))?;
@@ -854,54 +778,43 @@ impl AotSimulator {
             *sym
         };
         // AOT_NOOBS=1 points the obs-settle at the full settle (A/B the obs-slice win).
-        let obs_sym: &[u8] = if std::env::var("AOT_NOOBS").is_ok() { b"settle" } else { b"settle_obs" };
+        let obs_sym: &[u8] = if std::env::var("AOT_NOOBS").is_ok() || std::env::var("AOT_NOFUSE").is_ok() { b"settle" } else { b"settle_obs" };
         let settle_obs_fn = unsafe {
             let sym: libloading::Symbol<extern "C" fn(*mut u8)> =
                 lib.get(obs_sym).map_err(|e| aot_err(format!("sym settle_obs: {e}")))?;
             *sym
         };
 
-        // Combinationally-driven signals need a settle to observe; trivial
-        // register/input-aliased outputs are refreshed at commit, so they don't.
-        let mut needs_settle = vec![false; num_signals];
-        for block in [&machine.streams.async_reset_comb, &machine.streams.comb] {
-            for packet in &block.packets {
-                for effect in &packet.effects {
-                    match effect {
-                        PackedEffect::StoreSignal { dst, .. } | PackedEffect::CaptureReg { dst, .. } => {
-                            if *dst < num_signals {
-                                needs_settle[*dst] = true;
-                            }
-                        }
-                        PackedEffect::MemoryWrite { .. } => {}
-                    }
-                }
-            }
-        }
-        for (dst, _) in trivial_output_aliases(machine) {
-            if dst < num_signals {
-                needs_settle[dst] = false;
-            }
-        }
         let is_output: Vec<bool> = machine.source.signals.iter()
             .map(|s| s.kind == PackedSignalKind::Output).collect();
 
-        Ok(Self {
+        let mut sim = Self {
             _lib: lib,
             tick_many_fn,
             tick_clocked_fn,
-            clock_bit: clock_bit_assignment(machine),
+            clock_bit: clock_bits(machine)?,
             settle_fn,
             settle_obs_fn,
             full_dirty: false,
             obs_dirty: false,
-            needs_settle,
+            host_dirty: false,
+            has_async_reset: !machine.streams.async_reset_comb.packets.is_empty(),
+            needs_settle: post_tick_settle_mask(machine),
             is_output,
             state: vec![0u128; layout.total.div_ceil(16).max(1)],
             off: layout.off,
             widths,
             num_signals,
-        })
+        };
+        for &(index, value) in &machine.source.initial.registers {
+            sim.write_value(sim.off[index], sim.widths[index], value);
+        }
+        for (memory, addr, value) in machine.source.initial.memory_values() {
+            let offset = layout.mem_base[memory] + addr * layout.mem_entry[memory];
+            sim.write_value(offset, machine.source.memories[memory].data_layout.width, value);
+        }
+        sim.settle_full();
+        Ok(sim)
     }
 
     /// Profile-guided build: (1) compile an instrumented lib
@@ -915,17 +828,16 @@ impl AotSimulator {
         machine: &PackedMachineProgram,
         profile: F,
     ) -> Result<Self, ErrorReport> {
-        let c = generate_c(machine)?;
-        let stamp = format!("{:x}", fxhash(c.as_bytes()));
-        let profdir = std::env::temp_dir().join(format!("rrtl_pgo_{stamp}"));
-        let _ = std::fs::remove_dir_all(&profdir);
-        std::fs::create_dir_all(&profdir).map_err(|e| aot_err(format!("mkdir profdir: {e}")))?;
-        let raw = profdir.join("rrtl.profraw");
-        // profile runtime writes to LLVM_PROFILE_FILE on flush; set before dlopen.
-        std::env::set_var("LLVM_PROFILE_FILE", &raw);
+        // A profile run owns its directory. Never remove another concurrent
+        // run's files or change the process-wide LLVM_PROFILE_FILE variable.
+        let profile_dir = tempfile::Builder::new()
+            .prefix("rrtl-pgo-")
+            .tempdir()
+            .map_err(|e| aot_err(format!("create profile directory: {e}")))?;
+        let profdir = profile_dir.path();
 
         // 1. instrumented build + 2. profile run.
-        let mut instr = Self::build(machine, &[format!("-fprofile-generate={}", profdir.display())], "_instr")?;
+        let mut instr = Self::build(machine, &[format!("-fprofile-generate={}", profdir.display())])?;
         profile(&mut instr);
         // 3. flush the counters to disk, then unload.
         unsafe {
@@ -937,7 +849,7 @@ impl AotSimulator {
 
         // merge raw → profdata (Apple clang ships llvm-profdata via `xcrun`).
         let profdata = profdir.join("merged.profdata");
-        let raws: Vec<_> = std::fs::read_dir(&profdir)
+        let raws: Vec<_> = std::fs::read_dir(profdir)
             .map_err(|e| aot_err(format!("read profdir: {e}")))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().map_or(false, |x| x == "profraw"))
@@ -960,7 +872,7 @@ impl AotSimulator {
         }
 
         // 4. profile-use build.
-        Self::build(machine, &[format!("-fprofile-use={}", profdata.display())], "_pgo")
+        Self::build(machine, &[format!("-fprofile-use={}", profdata.display())])
     }
 
     fn state_ptr(&mut self) -> *mut u8 {
@@ -973,14 +885,33 @@ impl AotSimulator {
     pub fn get_signal(&mut self, index: usize) -> u64 {
         self.get_signal_u128(index) as u64
     }
-    pub fn set_signal_u128(&mut self, index: usize, value: u128) {
-        let v = (value & mask128(self.widths[index])).to_le_bytes();
-        let (o, n) = (self.off[index], store_bytes(self.widths[index]));
-        let p = self.state_ptr();
-        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), p.add(o), n) };
+    fn write_value(&mut self, offset: usize, width: u32, value: u128) {
+        let v = (value & mask128(width)).to_le_bytes();
+        let bytes = store_bytes(width);
+        assert!(offset <= self.state_bytes() - bytes);
+        // The layout reserves at least "bytes" at this offset in the aligned state.
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), self.state_ptr().add(offset), bytes) };
     }
+
+    fn settle_full(&mut self) {
+        (self.settle_fn)(self.state_ptr());
+        self.full_dirty = false;
+        self.obs_dirty = false;
+        self.host_dirty = false;
+    }
+
+    pub fn set_signal_u128(&mut self, index: usize, value: u128) {
+        self.write_value(self.off[index], self.widths[index], value);
+        self.host_dirty = true;
+        if self.has_async_reset {
+            self.settle_full();
+        }
+    }
+
     pub fn get_signal_u128(&mut self, index: usize) -> u128 {
-        if self.needs_settle[index] {
+        if self.host_dirty {
+            self.settle_full();
+        } else if self.needs_settle[index] {
             if self.is_output[index] {
                 // an output port → the cheap obs-settle suffices (it stores ports)
                 if self.obs_dirty {
@@ -989,9 +920,7 @@ impl AotSimulator {
                 }
             } else if self.full_dirty {
                 // an internal comb signal → needs the full settle
-                (self.settle_fn)(self.state_ptr());
-                self.full_dirty = false;
-                self.obs_dirty = false;
+                self.settle_full();
             }
         }
         let (o, n) = (self.off[index], store_bytes(self.widths[index]));
@@ -1002,23 +931,27 @@ impl AotSimulator {
     }
 
     pub fn tick(&mut self) {
-        let p = self.state_ptr();
-        (self.tick_many_fn)(p, 1);
-        self.full_dirty = true;
-        self.obs_dirty = true;
+        self.tick_many(1);
     }
     pub fn tick_many(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
         let p = self.state_ptr();
         (self.tick_many_fn)(p, n as i64);
+        self.host_dirty = false;
         self.full_dirty = true;
         self.obs_dirty = true;
+        if self.has_async_reset {
+            self.settle_full();
+        }
     }
 
     /// Advance one cycle, gating register commits by clock (multi-clock).
     /// `active_clocks` lists the clock SIGNAL INDICES with a rising edge this
     /// step; registers on other clocks hold. Single-step (the active set varies
     /// per cycle). With every clock listed it is identical to one `tick`.
-    /// Unclocked registers always commit. (Memory writes are not yet gated.)
+    /// Unclocked registers always commit. Memory writes follow their writing clock.
     pub fn tick_clocked(&mut self, active_clocks: &[usize]) {
         let mut mask = 0u64;
         for &clk in active_clocks {
@@ -1028,8 +961,12 @@ impl AotSimulator {
         }
         let p = self.state_ptr();
         (self.tick_clocked_fn)(p, mask);
+        self.host_dirty = false;
         self.full_dirty = true;
         self.obs_dirty = true;
+        if self.has_async_reset {
+            self.settle_full();
+        }
     }
 
     /// Total packed state size in bytes.
@@ -1040,24 +977,6 @@ impl AotSimulator {
     pub fn signal_count(&self) -> usize {
         self.num_signals
     }
-}
-
-fn dylib_ext() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    }
-}
-
-/// Tiny FNV-1a so temp filenames are stable per generated program (no rng).
-fn fxhash(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
 }
 
 #[cfg(test)]

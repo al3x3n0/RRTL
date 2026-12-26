@@ -187,7 +187,7 @@ impl BitParallelSimulator {
             }
         }
         let words = lanes.div_ceil(64).max(1);
-        Ok(Self {
+        let mut sim = Self {
             machine: std::sync::Arc::new(machine.clone()),
             lanes,
             words,
@@ -209,7 +209,12 @@ impl BitParallelSimulator {
             misr_obs: Vec::new(),
             misr_sig: Vec::new(),
             vcov: Vec::new(),
-        })
+        };
+        for &(idx, value) in &machine.source.initial.registers {
+            sim.state[idx * words..(idx + 1) * words].fill(if value == 0 { 0 } else { u64::MAX });
+        }
+        sim.settle();
+        Ok(sim)
     }
 
     /// Inject a stuck-at fault: clamp `signal` in `lane` to `value` every cycle
@@ -268,6 +273,9 @@ impl BitParallelSimulator {
         } else {
             self.state[slot] &= !(1u64 << b);
         }
+        if !self.machine.streams.async_reset_comb.packets.is_empty() {
+            self.settle();
+        }
     }
 
     /// Set signal `idx` to the same `bit` on every lane (broadcast).
@@ -275,6 +283,9 @@ impl BitParallelSimulator {
         let fill = if bit { u64::MAX } else { 0 };
         for w in 0..self.words {
             self.state[idx * self.words + w] = fill;
+        }
+        if !self.machine.streams.async_reset_comb.packets.is_empty() {
+            self.settle();
         }
     }
 
@@ -403,16 +414,15 @@ impl BitParallelSimulator {
                                 self.clamp_signal(*dst);
                             }
                         }
-                        PackedEffect::CaptureReg { dst, value, reset } => {
-                            // async-reset-comb: immediate conditional store.
-                            let v = value.0 * self.words;
+                        PackedEffect::CaptureReg { dst, reset, .. } => {
+                            // An inactive asynchronous reset must hold the register.
                             if let Some(r) = reset {
                                 let mut asserted = vec![0u64; self.words];
                                 self.reset_asserted(r, &mut asserted);
                                 let rv = if r.value.first().copied().unwrap_or(0) & 1 == 1 { u64::MAX } else { 0 };
                                 let d = dst * self.words;
                                 for k in 0..self.words {
-                                    self.state[d + k] = (asserted[k] & rv) | (!asserted[k] & work[v + k]);
+                                    self.state[d + k] = (asserted[k] & rv) | (!asserted[k] & self.state[d + k]);
                                 }
                                 if !self.forces.is_empty() {
                                     self.clamp_signal(*dst);
@@ -1133,7 +1143,10 @@ pub struct BitParallelAot {
 impl BitParallelAot {
     pub fn compile_lanes(machine: &PackedMachineProgram, lanes: usize) -> Result<Self, ErrorReport> {
         // Reuse the interpreter's scope validation (all 1-bit, gate-level, no mem).
-        let _ = BitParallelSimulator::new(machine, 64)?;
+        if !machine.streams.async_reset_comb.packets.is_empty() {
+            return Err(bp_err("bit-parallel AOT does not support asynchronous resets"));
+        }
+        let initial = BitParallelSimulator::new(machine, 64)?;
         let num_signals = machine.source.signals.len();
         let groups = lanes.max(1).div_ceil(64);
         let (tus, ncaps) = aot::generate_tus(machine, num_signals)?;
@@ -1152,6 +1165,9 @@ impl BitParallelAot {
         };
         let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
         let dir = std::env::temp_dir();
+        // Keep the reusable cache, but publish only completed objects and
+        // libraries. Concurrent builds must never see a partially written file.
+        let build = tempfile::tempdir().map_err(|e| bp_err(format!("build dir: {e}")))?;
 
         // Compile each TU to a content-addressed .o IN PARALLEL. An object whose
         // hash already exists on disk is reused (incremental: an unchanged chunk
@@ -1165,17 +1181,19 @@ impl BitParallelAot {
                 if opath.exists() {
                     return Ok(opath); // cache hit — skip clang entirely
                 }
-                let cpath = dir.join(format!("rrtl_bp_tu_{h}.c"));
+                let cpath = build.path().join(format!("{h}.c"));
+                let staged = build.path().join(format!("{h}.o"));
                 std::fs::write(&cpath, src).map_err(|e| bp_err(format!("write TU: {e}")))?;
                 let out = std::process::Command::new(&cc)
                     .args([opt.as_str(), "-c", "-fPIC", "-o"])
-                    .arg(&opath)
+                    .arg(&staged)
                     .arg(&cpath)
                     .output()
                     .map_err(|e| bp_err(format!("spawn {cc}: {e}")))?;
                 if !out.status.success() {
                     return Err(bp_err(format!("{cc} {opt} -c failed: {}", String::from_utf8_lossy(&out.stderr))));
                 }
+                std::fs::rename(staged, &opath).map_err(|e| bp_err(format!("cache object: {e}")))?;
                 Ok(opath)
             })
             .collect();
@@ -1185,15 +1203,17 @@ impl BitParallelAot {
         let lib_stamp = hash(&objs.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("|"));
         let libpath = dir.join(format!("librrtl_bp_{lib_stamp}.{ext}"));
         if !libpath.exists() {
+            let staged = build.path().join(format!("lib.{ext}"));
             let out = std::process::Command::new(&cc)
                 .args(["-shared", "-fPIC", "-o"])
-                .arg(&libpath)
+                .arg(&staged)
                 .args(&objs)
                 .output()
                 .map_err(|e| bp_err(format!("spawn {cc} (link): {e}")))?;
             if !out.status.success() {
                 return Err(bp_err(format!("{cc} link failed: {}", String::from_utf8_lossy(&out.stderr))));
             }
+            std::fs::rename(staged, &libpath).map_err(|e| bp_err(format!("cache library: {e}")))?;
         }
         let lib = unsafe { libloading::Library::new(&libpath) }.map_err(|e| bp_err(format!("dlopen: {e}")))?;
         let tick_fn = unsafe {
@@ -1211,7 +1231,8 @@ impl BitParallelAot {
             _lib: lib,
             tick_fn,
             tick_force_fn,
-            state: vec![0u64; words],
+            // The one-word interpreter layout is one group of compiled state.
+            state: initial.state.repeat(groups),
             // ≥ groups words even when ncaps == 0 so the parallel group-chunk zip
             // never truncates (the C never reads nx in that case).
             nx: vec![0u64; (ncaps * groups).max(groups)],

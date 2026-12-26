@@ -13,8 +13,6 @@ use serde::{Deserialize, Serialize};
 
 pub mod instance_fold;
 pub mod interp;
-pub mod lane_split;
-pub mod work_steal;
 
 pub const WORKGROUP_SIZE: u32 = 64;
 const TRACE_REPLAY_HEADER_WORDS: usize = 10;
@@ -643,8 +641,16 @@ impl GpuBatchSimulator {
 
         let value_words = program.total_signal_words * lanes;
         let memory_words = program.total_memory_words_per_lane * lanes;
-        let values = vec![0; value_words];
-        let memories = vec![0; memory_words];
+        let (values, memories) = match options.memory_layout {
+            GpuMemoryLayout::LaneMajor => {
+                let storage = program.initial_storage(lanes);
+                (storage.values, storage.memories)
+            }
+            GpuMemoryLayout::WordMajor => (
+                interp::broadcast_initial(program.total_signal_words, lanes, program.initial_signal_words()),
+                interp::broadcast_initial(program.total_memory_words_per_lane, lanes, program.initial_memory_words()),
+            ),
+        };
 
         let values_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rrtl-gpu-sim-values"),
@@ -794,7 +800,7 @@ impl GpuBatchSimulator {
             entry_point: "replay_trace",
         });
 
-        Ok(Self {
+        let mut sim = Self {
             lanes,
             program,
             memory_layout: options.memory_layout,
@@ -814,7 +820,9 @@ impl GpuBatchSimulator {
             memories_buffer,
             values_readback,
             memories_readback,
-        })
+        };
+        sim.eval_combinational()?;
+        Ok(sim)
     }
 
     pub fn set_input(&mut self, signal: Signal, lane_values: &[u32]) -> Result<(), ErrorReport> {

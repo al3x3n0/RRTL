@@ -11,14 +11,6 @@
 //! instances — the regression/fuzzing throughput regime.
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example batch_jit
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rayon::prelude::*;
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
@@ -37,16 +29,15 @@ fn run() {
 
     // One compiled design; the tick_many code is reentrant over its state pointer.
     let jit = JitSimulator::compile(&machine).unwrap();
-    let tick = jit.tick_many_fn_ptr();
-    let slen = jit.state_words().len();
+    let tick = jit.batch_ticker();
+    let initial = jit.state_words();
 
     let cores = rayon::current_num_threads();
     let instances = cores * 64; // many independent instances per core
-    let cycles = 200_000i64;
+    let cycles = 200_000usize;
 
     // per-instance seed → a distinct, deterministic run (held inputs).
     let seed = |st: &mut [i64], i: usize| {
-        st.iter_mut().for_each(|w| *w = 0);
         st[clk * 2] = 1;
         st[cfg_we * 2] = 1;
         st[cfg_in * 2] = (i % 4) as i64; // mode 0..3
@@ -55,35 +46,28 @@ fn run() {
     };
 
     // ---- single-core (serial over instances) ----
-    let mut states: Vec<Vec<i64>> = (0..instances).map(|_| vec![0i64; slen]).collect();
+    let mut states: Vec<Vec<i64>> = vec![initial.to_vec(); instances];
     let t = Instant::now();
     for (i, st) in states.iter_mut().enumerate() {
         seed(st, i);
-        tick(st.as_mut_ptr(), cycles);
+        tick(st, cycles);
     }
     let serial_secs = t.elapsed().as_secs_f64();
     let serial_out: Vec<i64> = states.iter().map(|st| st[acc * 2]).collect();
 
     // ---- multi-core (rayon par_iter_mut: each thread owns disjoint buffers) ----
-    let mut states2: Vec<Vec<i64>> = (0..instances).map(|_| vec![0i64; slen]).collect();
+    let mut states2: Vec<Vec<i64>> = vec![initial.to_vec(); instances];
     let t = Instant::now();
     states2.par_iter_mut().enumerate().for_each(|(i, st)| {
         seed(st, i);
-        tick(st.as_mut_ptr(), cycles);
+        tick(st, cycles);
     });
     let par_secs = t.elapsed().as_secs_f64();
     let par_out: Vec<i64> = states2.iter().map(|st| st[acc * 2]).collect();
 
     let total = instances as f64 * cycles as f64;
-    let bit_exact = serial_out == par_out;
-    println!("bulk-synchronous batch on the scalar JIT — cfgdsp, {instances} instances × {cycles} cycles");
-    println!("rayon threads (cores): {cores}\n");
-    println!("  single-core : {:.0} M inst-cyc/s", total / serial_secs / 1e6);
-    println!("  {cores}-core    : {:.0} M inst-cyc/s   =>  {:.2}x over 1 core (~linear)",
-        total / par_secs / 1e6, serial_secs / par_secs);
-    println!("  bit-exact (serial == parallel per instance): {}", if bit_exact { "YES" } else { "NO" });
-    println!("  (note: a >cores speedup reflects M3 P/E-core heterogeneity — the serial baseline is not");
-    println!("   pinned to a fast P-core; the takeaway is at-or-near-linear scaling, not super-linearity.)");
-    println!("\n  => batch over independent instances syncs ONCE (at join), not per cycle — the work");
-    println!("     between syncs is {cycles}×{instances} cycles, so multi-core scales ~linearly.");
+    assert_eq!(serial_out, par_out, "serial and parallel results differ");
+    println!("Verified {instances} independent cfgdsp instances with {cores} workers");
+    println!("Serial {:.1} M cycles/s", total / serial_secs / 1e6);
+    println!("Parallel {:.1} M cycles/s", total / par_secs / 1e6);
 }

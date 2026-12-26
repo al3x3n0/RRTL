@@ -180,29 +180,7 @@ impl LinearAot {
         c.push_str("  }\n }\n}\n");
 
         // 5. Compile + dlopen.
-        let stamp = {
-            let mut h = 0xcbf29ce484222325u64;
-            for byte in c.as_bytes() {
-                h = (h ^ *byte as u64).wrapping_mul(0x100000001b3);
-            }
-            format!("{h:x}")
-        };
-        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
-        let dir = std::env::temp_dir();
-        let cpath = dir.join(format!("rrtl_linaot_{stamp}.c"));
-        let libpath = dir.join(format!("librrtl_linaot_{stamp}.{ext}"));
-        std::fs::write(&cpath, &c).map_err(|e| lin_err(format!("write C: {e}")))?;
-        let cc = std::env::var("CC").unwrap_or_else(|_| "clang".into());
-        let out = std::process::Command::new(&cc)
-            .args(["-O3", "-shared", "-fPIC", "-o"])
-            .arg(&libpath)
-            .arg(&cpath)
-            .output()
-            .map_err(|e| lin_err(format!("spawn {cc}: {e}")))?;
-        if !out.status.success() {
-            return Err(lin_err(format!("{cc} -O3 failed: {}", String::from_utf8_lossy(&out.stderr))));
-        }
-        let lib = unsafe { libloading::Library::new(&libpath) }.map_err(|e| lin_err(format!("dlopen: {e}")))?;
+        let lib = crate::native::compile_c(&c, &[])?;
         let tick_fn = unsafe {
             let sym: libloading::Symbol<extern "C" fn(*mut u64, i64, i64)> =
                 lib.get(b"tick_lin").map_err(|e| lin_err(format!("sym tick_lin: {e}")))?;
@@ -212,11 +190,8 @@ impl LinearAot {
         let words = lanes.max(1).div_ceil(64);
         let mut linear_dsts: Vec<usize> = raws.iter().map(|r| r.dst).collect();
         linear_dsts.sort_unstable();
-        // Registers start at 0 (matching the scalar/SIMD oracle's zero-initialized
-        // state); reset is applied when the caller drives the reset signal. Do NOT
-        // pre-seed reset values — other cones read a register's pre-reset value, so
-        // seeding would diverge the first cycle.
-        Ok(Self {
+        // A reset value is distinct from an explicit power-on initializer.
+        let mut sim = Self {
             _lib: lib,
             tick_fn,
             state: vec![0u64; total_planes * words],
@@ -227,7 +202,13 @@ impl LinearAot {
             lanes: words * 64,
             linear_dsts,
             input_leaves,
-        })
+        };
+        for &(reg, value) in &program.initial.registers {
+            for lane in 0..sim.lanes {
+                sim.set_signal(reg, lane, value);
+            }
+        }
+        Ok(sim)
     }
 
     pub fn lanes(&self) -> usize {

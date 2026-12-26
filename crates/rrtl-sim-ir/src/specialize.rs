@@ -20,8 +20,7 @@ use std::collections::{HashMap, HashSet};
 use rrtl_ir::{uint, BitType};
 
 use crate::{
-    PackedEffect, PackedExpr, PackedExprKind, PackedInstr, PackedInstrKind, PackedMachineProgram,
-    PackedOp, PackedProgram, PackedValueId,
+    PackedEffect, PackedInstr, PackedInstrKind, PackedMachineProgram, PackedValueId,
 };
 
 /// Counters describing what specialization changed, for measurement/reporting.
@@ -178,6 +177,9 @@ pub fn rebalance_mux_chains_program(
 }
 
 fn rebalance_block(block: &mut crate::PackedBlock, stats: &mut RebalanceStats) {
+    if block.reuses_value_ids() {
+        renumber_values(block);
+    }
     // Flatten to a single instruction list (defs-before-uses preserved) plus the
     // effects in order; none of the machine-program engines use packet boundaries
     // for parallelism, so re-packetizing is free.
@@ -360,202 +362,7 @@ fn rebalance_block(block: &mut crate::PackedBlock, stats: &mut RebalanceStats) {
 }
 
 // =============================================================================
-// Pass 2: constant-multiply strength reduction (expr-tree level).
-// =============================================================================
-//
-// Rewrites `e * C` (C a constant, e not) into a sum/difference of shifted copies
-// of `e`, `Σ ± (e << k_i)`, using a non-adjacent form (NAF / canonical
-// signed-digit) decomposition of C to minimise the number of terms. A left shift
-// `e << k` is expressed without any new opcode as `Trunc_w(Concat([e, 0_k]))`
-// (Concat is MSB-first, so the zero literal lands in the low k bits).
-//
-// This runs at the PackedExpr level so it benefits every backend (CPU SIMD and
-// the GPU interpreter), and it is gated to the regime where it actually pays:
-// multi-limb multiplies (where the half-product multiply is expensive) by
-// constants with few signed digits. On 1-limb (≤32-bit) designs the native
-// multiply is a single cheap op and the kernel is bandwidth-bound, so we leave
-// those alone — adding shift/concat/add ops there would only add traffic.
-
-/// Max NAF terms to still prefer strength reduction over a multi-limb multiply.
-const STRENGTH_MAX_TERMS: usize = 4;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StrengthStats {
-    /// Constant multiplies replaced by shift/add chains.
-    pub reduced: usize,
-    /// `e * 0`-equivalent multiplies folded to zero.
-    pub zeroed: usize,
-}
-
-/// Run constant-multiply strength reduction over every expression in a program.
-/// The result is observationally equivalent to the input.
-pub fn strength_reduce_program(prog: &PackedProgram) -> (PackedProgram, StrengthStats) {
-    let mut out = prog.clone();
-    let mut stats = StrengthStats::default();
-    for stream in [
-        &mut out.streams.async_reset_comb,
-        &mut out.streams.comb,
-        &mut out.streams.tick_next,
-        &mut out.streams.tick_commit,
-    ] {
-        for packet in stream.iter_mut() {
-            for op in &mut packet.ops {
-                match op {
-                    PackedOp::Assign { expr, .. } => reduce_expr(expr, &mut stats),
-                    PackedOp::CaptureReg { next, .. } => reduce_expr(next, &mut stats),
-                    PackedOp::MemoryWrite {
-                        enable, addr, data, ..
-                    } => {
-                        reduce_expr(enable, &mut stats);
-                        reduce_expr(addr, &mut stats);
-                        reduce_expr(data, &mut stats);
-                    }
-                }
-            }
-        }
-    }
-    (out, stats)
-}
-
-/// Bottom-up rewrite of one expression in place.
-fn reduce_expr(expr: &mut PackedExpr, stats: &mut StrengthStats) {
-    for child in expr_children_mut(&mut expr.kind) {
-        reduce_expr(child, stats);
-    }
-    if let PackedExprKind::Mul(a, b) = &expr.kind {
-        let w = expr.ty.width;
-        // Pick the constant operand (if exactly one) and the variable operand.
-        let (var, konst) = match (lit_value(a), lit_value(b)) {
-            (None, Some(c)) => (a.as_ref(), c),
-            (Some(c), None) => (b.as_ref(), c),
-            _ => return, // both const (let const-fold handle) or neither
-        };
-        if let Some(c) = to_u128(&konst) {
-            let c = c & mask_u128(w);
-            let terms = naf(c, w);
-            if c == 0 {
-                *expr = lit_expr(0, w);
-                stats.zeroed += 1;
-            } else if w > 32 && !terms.is_empty() && terms.len() <= STRENGTH_MAX_TERMS {
-                *expr = build_shift_add(var, &terms, w);
-                stats.reduced += 1;
-            }
-        }
-    }
-}
-
-/// Non-adjacent form of `c` within `width` bits: a minimal list of `(shift, sign)`
-/// with `c ≡ Σ sign·2^shift (mod 2^width)`. Terms at or above `width` are dropped
-/// (they vanish mod 2^width).
-fn naf(mut c: u128, width: u32) -> Vec<(u32, i32)> {
-    let mut out = Vec::new();
-    let mut k = 0u32;
-    while c != 0 && k <= width + 1 {
-        if c & 1 == 1 {
-            let d: i32 = if c & 3 == 3 { -1 } else { 1 };
-            if d == -1 {
-                c += 1;
-            } else {
-                c -= 1;
-            }
-            out.push((k, d));
-        }
-        c >>= 1;
-        k += 1;
-    }
-    out.retain(|&(k, _)| k < width);
-    out
-}
-
-/// Build `Σ sign·(var << shift)` as an expression of width `w`.
-fn build_shift_add(var: &PackedExpr, terms: &[(u32, i32)], w: u32) -> PackedExpr {
-    let mut acc: Option<PackedExpr> = None;
-    for &(k, sign) in terms {
-        let shifted = shift_left(var.clone(), k, w);
-        acc = Some(match acc {
-            None => {
-                if sign > 0 {
-                    shifted
-                } else {
-                    sub_expr(lit_expr(0, w), shifted, w)
-                }
-            }
-            Some(a) => {
-                if sign > 0 {
-                    add_expr(a, shifted, w)
-                } else {
-                    sub_expr(a, shifted, w)
-                }
-            }
-        });
-    }
-    acc.unwrap_or_else(|| lit_expr(0, w))
-}
-
-/// `var << k`, truncated to width `w`. For `k == 0` this is just `var`.
-fn shift_left(var: PackedExpr, k: u32, w: u32) -> PackedExpr {
-    if k == 0 {
-        return var;
-    }
-    // Concat is MSB-first: {var, 0_k} places the zero literal in the low k bits.
-    let concat = PackedExpr {
-        ty: uint(w + k),
-        kind: PackedExprKind::Concat(vec![var, lit_expr(0, k)]),
-    };
-    PackedExpr {
-        ty: uint(w),
-        kind: PackedExprKind::Trunc(Box::new(concat)),
-    }
-}
-
-fn add_expr(a: PackedExpr, b: PackedExpr, w: u32) -> PackedExpr {
-    PackedExpr {
-        ty: uint(w),
-        kind: PackedExprKind::Add(Box::new(a), Box::new(b)),
-    }
-}
-
-fn sub_expr(a: PackedExpr, b: PackedExpr, w: u32) -> PackedExpr {
-    PackedExpr {
-        ty: uint(w),
-        kind: PackedExprKind::Sub(Box::new(a), Box::new(b)),
-    }
-}
-
-fn lit_expr(v: u128, w: u32) -> PackedExpr {
-    PackedExpr {
-        ty: uint(w),
-        kind: PackedExprKind::Lit(from_u128(v, w)),
-    }
-}
-
-fn lit_value(e: &PackedExpr) -> Option<Vec<u32>> {
-    match &e.kind {
-        PackedExprKind::Lit(v) => Some(v.clone()),
-        _ => None,
-    }
-}
-
-fn expr_children_mut(kind: &mut PackedExprKind) -> Vec<&mut PackedExpr> {
-    use PackedExprKind::*;
-    match kind {
-        Lit(_) | Signal(_) => vec![],
-        Not(a) | Zext(a) | Sext(a) | Trunc(a) | Cast(a) | Slice { expr: a, .. }
-        | MemRead { addr: a, .. } => vec![a.as_mut()],
-        And(a, b) | Or(a, b) | Xor(a, b) | Add(a, b) | Sub(a, b) | Mul(a, b) | Eq(a, b)
-        | Ne(a, b) => vec![a.as_mut(), b.as_mut()],
-        Lt { lhs, rhs, .. } => vec![lhs.as_mut(), rhs.as_mut()],
-        Mux {
-            cond,
-            then_expr,
-            else_expr,
-        } => vec![cond.as_mut(), then_expr.as_mut(), else_expr.as_mut()],
-        Concat(parts) => parts.iter_mut().collect(),
-    }
-}
-
-// =============================================================================
-// Pass 4: liveness-based value-slot allocation.
+// Liveness-based value-slot allocation.
 // =============================================================================
 //
 // Renumbers each block's SSA value ids with slot REUSE: two values whose live
@@ -599,6 +406,49 @@ pub fn slot_allocate_program(prog: &PackedMachineProgram) -> (PackedMachineProgr
     (out, stats)
 }
 
+impl crate::PackedBlock {
+    /// A slot-allocated block can define the same temporary in several packets.
+    pub fn reuses_value_ids(&self) -> bool {
+        let mut seen = HashSet::new();
+        self.packets.iter().flat_map(|p| &p.instrs).any(|i| !seen.insert(i.dst))
+    }
+
+    /// Generated locals and value-indexed optimization tables require one
+    /// definition per id. The interpreter keeps using the original compact block.
+    pub(crate) fn ssa_form(&self) -> std::borrow::Cow<'_, Self> {
+        if self.reuses_value_ids() {
+            let mut block = self.clone();
+            renumber_values(&mut block);
+            std::borrow::Cow::Owned(block)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+}
+
+/// Compact ids in definition order. Rewrite reads before recording the new
+/// destination so that every use sees its reaching definition.
+fn renumber_values(block: &mut crate::PackedBlock) {
+    let mut latest = HashMap::new();
+    let mut next = 0;
+    for packet in &mut block.packets {
+        for instr in &mut packet.instrs {
+            for id in instr_operands_mut(&mut instr.kind) {
+                *id = latest[id];
+            }
+            let new = PackedValueId(next);
+            latest.insert(instr.dst, new);
+            instr.dst = new;
+            next += 1;
+        }
+        for effect in &mut packet.effects {
+            for id in effect_operands_mut(effect) {
+                *id = latest[id];
+            }
+        }
+    }
+}
+
 fn block_value_count(block: &crate::PackedBlock) -> usize {
     block
         .packets
@@ -612,8 +462,8 @@ fn block_value_count(block: &crate::PackedBlock) -> usize {
 /// Allocate (and rewrite) slot ids for one block; returns the slot count.
 fn allocate_block_slots(block: &mut crate::PackedBlock) -> usize {
     let n = block_value_count(block);
-    if n == 0 {
-        return 0;
+    if n == 0 || block.reuses_value_ids() {
+        return n;
     }
 
     // Last packet at which each value is read (as an instr or effect operand).
@@ -692,6 +542,9 @@ enum Repl {
 }
 
 fn specialize_block(block: &mut crate::PackedBlock, stats: &mut SpecializeStats) {
+    if block.reuses_value_ids() {
+        renumber_values(block);
+    }
     stats.instrs_before += block.packets.iter().map(|p| p.instrs.len()).sum::<usize>();
 
     // --- Forward pass: constant propagation + algebraic identities + copy-prop.
@@ -757,30 +610,7 @@ fn specialize_block(block: &mut crate::PackedBlock, stats: &mut SpecializeStats)
     let after_dce: usize = block.packets.iter().map(|p| p.instrs.len()).sum();
     stats.dead += before_dce - after_dce;
 
-    // --- Compact value ids to 0..N in definition order, shrinking the value
-    // workspace (a footprint win and a preview of liveness slot allocation).
-    let mut remap: HashMap<usize, usize> = HashMap::new();
-    let mut next = 0usize;
-    for packet in &block.packets {
-        for instr in &packet.instrs {
-            remap.insert(instr.dst.0, next);
-            next += 1;
-        }
-    }
-    for packet in &mut block.packets {
-        for instr in &mut packet.instrs {
-            instr.dst = PackedValueId(remap[&instr.dst.0]);
-            for id in instr_operands_mut(&mut instr.kind) {
-                *id = PackedValueId(remap[&id.0]);
-            }
-        }
-        for effect in &mut packet.effects {
-            for id in effect_operands_mut(effect) {
-                *id = PackedValueId(remap[&id.0]);
-            }
-        }
-    }
-
+    renumber_values(block);
     stats.instrs_after += after_dce;
 }
 
@@ -1217,48 +1047,33 @@ mod tests {
         }
     }
 
-    /// Strength reduction must preserve simulation results for a range of
-    /// multiplier constants (sparse and dense, power-of-two and odd).
     #[test]
-    fn strength_reduction_preserves_semantics() {
-        for &cmul in &[2u128, 3, 4, 5, 8, 10, 640, 0x9e37_79b9_7f4a_7c15, 0xffff_ffff_ffff_ffff] {
+    fn constant_multiply_matches_wrapping_arithmetic() {
+        for cmul in [2u128, 3, 4, 5, 8, 10, 640, 0x9e37_79b9_7f4a_7c15, 0xffff_ffff_ffff_ffff] {
             let mut design = Design::new();
-            let (clk, din);
+            let (din, out);
             {
                 let mut m = design.module("Mul");
-                clk = m.input("clk", uint(1));
+                let clk = m.input("clk", uint(1));
                 din = m.input("din", uint(64));
                 let acc = m.reg("acc", uint(64));
                 m.clock(acc, clk);
                 m.next(acc, acc * lit_u(cmul, 64) + din);
-                let o = m.output("o", uint(64));
-                m.assign(o, acc);
+                out = m.output("o", uint(64));
+                m.assign(out, acc);
             }
             let compiled = compile(&design).unwrap();
             let program = lower_to_packed_program(&compiled, "Mul").unwrap();
-            let (reduced, _) = strength_reduce_program(&program);
-
-            let lanes = 4;
-            let mut a = crate::SimdCpuSimulator::new(program.clone(), lanes).unwrap();
-            let mut b = crate::SimdCpuSimulator::new(reduced, lanes).unwrap();
-            let din_v: Vec<u128> = (0..lanes as u128).map(|l| l.wrapping_mul(0x9e37_79b9) + 1).collect();
-            for s in [&mut a, &mut b] {
-                s.set_signal(clk, &vec![1u128; lanes]).unwrap();
-                s.set_signal(din, &din_v).unwrap();
-            }
-            let o = compiled
-                .find_module("Mul")
-                .and_then(|mm| mm.signals.iter().find(|s| s.name == "o"))
-                .map(|s| s.handle)
-                .unwrap();
+            let inputs = [1u128, 0x9e37_79b9, 0x1_0000_0001, u64::MAX as u128];
+            let mut sim = crate::SimdCpuSimulator::new(program, inputs.len()).unwrap();
+            sim.set_signal(din, &inputs).unwrap();
+            let mut expected = [0u128; 4];
             for cycle in 0..16 {
-                a.tick();
-                b.tick();
-                assert_eq!(
-                    a.get_signal(o).unwrap(),
-                    b.get_signal(o).unwrap(),
-                    "mismatch for *{cmul:#x} at cycle {cycle}"
-                );
+                for (value, input) in expected.iter_mut().zip(inputs) {
+                    *value = (*value * cmul + input) & u64::MAX as u128;
+                }
+                sim.tick().unwrap();
+                assert_eq!(sim.get_signal(out).unwrap(), expected, "factor {cmul:#x} cycle {cycle}");
             }
         }
     }

@@ -20,7 +20,7 @@
 //!   1. find that group and its joint key bits (greedily dropping flags whose
 //!      bits would push the key past `key_max`),
 //!   2. build a ROM by evaluating the decode cone over all `2^key` keys, packing
-//!      one output bit per flag,
+//!      each decoded field at its own width,
 //!   3. add the ROM as a [`PackedMemory`], emit `addr = pack(key bits)` and one
 //!      `MemRead`, and rewrite each flag's `then` to a 1-bit slice of the row,
 //!   4. run [`specialize_program`] to DCE the now-dead decode cone.
@@ -54,7 +54,7 @@ pub struct TabulateStats {
     /// Index of the ROM in the program's memory list (for `set_memory`).
     pub rom_mem_index: usize,
     /// ROM contents: one packed-flag word per key (length `rom_depth`).
-    pub rom_data: Vec<u128>,
+    pub rom_data: std::sync::Arc<Vec<u128>>,
     pub instrs_before: usize,
     pub instrs_after: usize,
 }
@@ -425,7 +425,9 @@ pub fn tabulate_decode_program(
     let mut key_bits: Vec<u32> = key_set.into_iter().collect();
     key_bits.sort_unstable();
     let k = key_bits.len() as u32;
-    let rom_depth = 1usize << k;
+    let Some(rom_depth) = 1usize.checked_shl(k) else {
+        return (machine.clone(), None);
+    };
     let nflags = flags.len();
 
     // Lay out each decoded value in the ROM row at a cumulative bit offset (a
@@ -453,7 +455,13 @@ pub fn tabulate_decode_program(
         .unwrap_or(32);
     let key_mask = mask_u128(key_signal_width);
 
-    let mut rom_data = vec![0u128; rom_depth];
+    if key_signal_width > 128 {
+        return (machine.clone(), None);
+    }
+    let mut rom_data = Vec::new();
+    if rom_data.try_reserve_exact(rom_depth).is_err() {
+        return (machine.clone(), None);
+    }
     let mut vals = vec![0u128; evaluator.ops.len()];
     for addr in 0..rom_depth {
         // Scatter the packed key bits into the instruction-register value.
@@ -470,7 +478,7 @@ pub fn tabulate_decode_program(
             let v = vals[slot] & mask_u128(flags[j].then_w);
             row |= v << row_offsets[j];
         }
-        rom_data[addr] = row;
+        rom_data.push(row);
     }
 
     // ---- Rewrite the program ----
@@ -487,13 +495,13 @@ pub fn tabulate_decode_program(
         .expect("program has at least one sourced signal for the ROM handle");
     let rom_mem_index = out.source.memories.len();
     let row_ty = BitType::new(row_width as Width, Signedness::Unsigned);
-    let rom_offset = out
-        .source
-        .memories
-        .iter()
-        .map(|m| m.offset + m.depth * m.data_layout.limbs)
-        .max()
-        .unwrap_or(0);
+    let rom_offset = out.source.total_memory_words_per_lane;
+    let rom_data = std::sync::Arc::new(rom_data);
+    out.source.total_memory_words_per_lane += rom_depth * limbs(row_width);
+    out.source.initial.memory_images.push(crate::MemoryInitializer {
+        memory: rom_mem_index,
+        values: rom_data.clone(),
+    });
     out.source.memories.push(PackedMemory {
         name: format!("{}.__decode_rom", out.source.top),
         source: borrow_sig,
@@ -675,7 +683,17 @@ mod tests {
 
         let mut plain = JitSimulator::compile(&machine).unwrap();
         let mut tabj = JitSimulator::compile(&tab).unwrap();
-        tabj.set_memory(stats.rom_mem_index, &stats.rom_data);
+        // An optimized program must work without the driver manually loading the ROM.
+        let memory = &tab.source.memories[stats.rom_mem_index];
+        let storage = tab.source.initial_storage(2);
+        let stride = tab.source.total_memory_words_per_lane;
+        assert_eq!(stride, memory.offset + stats.rom_depth * memory.data_layout.limbs);
+        for lane in 0..2 {
+            for (addr, &value) in stats.rom_data.iter().enumerate() {
+                let base = lane * stride + memory.offset + addr * memory.data_layout.limbs;
+                assert_eq!(storage.memories[base], value as u32);
+            }
+        }
 
         // Deterministic pseudo-random stimulus; outputs must match every cycle.
         let mut lcg = 0x1234_5678u32;

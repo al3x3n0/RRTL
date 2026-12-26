@@ -5,14 +5,6 @@
 //! comparison vs N Verilator processes (both native, both parallel across cores).
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example picorv32_jit_batch -- [instances] [cycles]
 fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
-fn run() {
     use rayon::prelude::*;
     use rrtl_sim_ir::jit::JitSimulator;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
@@ -28,8 +20,10 @@ fn run() {
         )).expect("assemble")
     };
 
-    let core = std::fs::read_to_string("bench/sv/picorv32.v").expect("read picorv32.v");
-    let soc = std::fs::read_to_string("bench/sv/picorv32_soc.v").expect("read picorv32_soc.v");
+    assert!(instances > 0 && cycles > 0, "instances and cycles must be positive");
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/sv");
+    let core = std::fs::read_to_string(format!("{base}/picorv32.v")).expect("read picorv32.v");
+    let soc = std::fs::read_to_string(format!("{base}/picorv32_soc.v")).expect("read picorv32_soc.v");
     let imported = import_sv(&format!("{core}\n{soc}\n"), Some("picorv32_soc")).expect("import_sv");
     let compiled = rrtl_core::compile(&imported.design).expect("compile");
     let program = lower_to_packed_program(&compiled, "picorv32_soc").expect("lower");
@@ -44,13 +38,12 @@ fn run() {
 
     let template = JitSimulator::compile(&machine).expect("jit compile");
     let mem_base = template.memory_word_base(mem_index);
-    let state_len = template.state_words().len();
-    let tick = template.tick_many_fn_ptr();
+    let tick = template.batch_ticker();
 
     // one independent state buffer per instance, each preloaded with its own program
     let mut buffers: Vec<Vec<i64>> = (0..instances)
         .map(|l| {
-            let mut buf = vec![0i64; state_len];
+            let mut buf = template.state_words().to_vec();
             buf[clk * 2] = 1; // clk=1 (each tick is an edge)
             let prog = prog_for(4 + (l as u32 % 60));
             for (k, w) in prog.iter().enumerate() {
@@ -60,29 +53,22 @@ fn run() {
         })
         .collect();
 
-    let run_one = |buf: &mut [i64]| unsafe {
+    let run_one = |buf: &mut [i64]| {
         buf[resetn * 2] = 0;
-        tick(buf.as_mut_ptr(), 8);
+        tick(buf, 8);
         buf[resetn * 2] = 1;
-        tick(buf.as_mut_ptr(), cycles as i64);
+        tick(buf, cycles);
     };
-
-    // correctness: instance 0 (limit 4 ⇒ sum 1..3 = 6); validate before timing
-    {
-        let mut b0 = buffers[0].clone();
-        run_one(&mut b0);
-        assert_eq!(b0[trap * 2], 0, "instance 0 trapped");
-        // limit=4 ⇒ sum of i=1,2,3 = 6
-        assert_eq!(b0[result * 2], 6, "instance 0 wrong result: {}", b0[result * 2]);
-    }
 
     let t = Instant::now();
     buffers.par_iter_mut().for_each(|buf| run_one(buf));
     let secs = t.elapsed().as_secs_f64();
-    let no_trap = buffers.iter().filter(|b| b[trap * 2] == 0).count();
-    let inst_cyc = (instances * cycles) as f64;
-    println!("picorv32 SoC batch on SCALAR JIT — {instances} instances (independent programs), {cycles} cycles, rayon");
-    println!("  {no_trap}/{instances} ran without trap");
-    println!("  total: {:.1} M-instance-cycles/s  ({:.2} M-cyc/s per instance avg)",
-        inst_cyc / secs / 1e6, inst_cyc / secs / 1e6 / instances as f64);
+    for (lane, state) in buffers.iter().enumerate() {
+        let limit = 4 + (lane % 60) as i64;
+        assert_eq!(state[trap * 2], 0, "instance {lane} trapped");
+        assert_eq!(state[result * 2], limit * (limit - 1) / 2, "wrong result in instance {lane}");
+    }
+    let inst_cyc = instances as f64 * cycles as f64;
+    println!("Verified {instances} PicoRV32 instances after {cycles} cycles each");
+    println!("{:.1} M instance-cycles/s", inst_cyc / secs / 1e6);
 }

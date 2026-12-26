@@ -16,6 +16,7 @@ cranelift-jit = { version = "0.110", optional = true }
 cranelift-module = { version = "0.110", optional = true }
 cranelift-native = { version = "0.110", optional = true }
 libloading = { version = "0.8", optional = true }
+tempfile = { version = "3", optional = true }
 
 [features]
 default = []
@@ -26,33 +27,30 @@ jit = [
     "dep:cranelift-module",
     "dep:cranelift-native",
 ]
-aot = ["dep:libloading"]
+aot = ["dep:libloading", "dep:tempfile"]
 
 [[example]]
-name = "jit_bench"
+name = "activity_jit"
+required-features = ["jit"]
 
 [[example]]
-name = "jit_activity_bench"
+name = "activity_sparsity_probe"
+required-features = ["jit"]
 
 [[example]]
-name = "simd_jit_batch_bench"
+name = "ai_mac_bench"
+required-features = ["jit"]
 
 [[example]]
-name = "extsim_compare"
-
-[[example]]
-name = "sv_cpu_bench"
-
-[[example]]
-name = "bitslice_aot_bench"
+name = "aot_bank"
 required-features = ["aot"]
 
 [[example]]
-name = "linear_aot_bench"
-required-features = ["aot"]
+name = "aot_check"
+required-features = ["aot", "jit"]
 
 [[example]]
-name = "aot_pgo"
+name = "aot_compiletime_probe"
 required-features = ["aot"]
 
 [[example]]
@@ -60,8 +58,48 @@ name = "aot_fusion_probe"
 required-features = ["aot"]
 
 [[example]]
-name = "hybrid_sim"
+name = "aot_incremental_probe"
 required-features = ["aot"]
+
+[[example]]
+name = "aot_pgo"
+required-features = ["aot"]
+
+[[example]]
+name = "aot_settle_obs"
+required-features = ["aot", "jit"]
+
+[[example]]
+name = "aot_settle_probe"
+required-features = ["aot"]
+
+[[example]]
+name = "aot_specialize_probe"
+required-features = ["aot"]
+
+[[example]]
+name = "batch_jit"
+required-features = ["jit"]
+
+[[example]]
+name = "bitslice_aot_bench"
+required-features = ["aot"]
+
+[[example]]
+name = "cone_activity_probe"
+required-features = ["jit"]
+
+[[example]]
+name = "divergent_batch"
+required-features = ["jit"]
+
+[[example]]
+name = "dyn_specialize"
+required-features = ["jit"]
+
+[[example]]
+name = "extsim_compare"
+required-features = ["jit"]
 
 [[example]]
 name = "fault_sim_aot"
@@ -72,9 +110,114 @@ name = "fault_sim_picorv32_aot"
 required-features = ["aot"]
 
 [[example]]
-name = "aot_incremental_probe"
+name = "function_check"
+required-features = ["jit"]
+
+[[example]]
+name = "hybrid_sim"
 required-features = ["aot"]
 
+[[example]]
+name = "jit_activity_bench"
+required-features = ["jit"]
+
+[[example]]
+name = "jit_bench"
+required-features = ["jit"]
+
+[[example]]
+name = "observe_slice"
+required-features = ["jit"]
+
+[[example]]
+name = "opencl_run_cpu"
+required-features = ["jit"]
+
+[[example]]
+name = "partitioned_jit"
+required-features = ["jit"]
+
+[[example]]
+name = "picorv32_activity"
+required-features = ["jit"]
+
+[[example]]
+name = "picorv32_aot"
+required-features = ["aot"]
+
+[[example]]
+name = "picorv32_aot_spec"
+required-features = ["aot"]
+
+[[example]]
+name = "picorv32_aot_subset"
+required-features = ["aot"]
+
+[[example]]
+name = "picorv32_bench"
+required-features = ["jit"]
+
+[[example]]
+name = "picorv32_exec"
+required-features = ["jit"]
+
+[[example]]
+name = "picorv32_jit_batch"
+required-features = ["jit"]
+
+[[example]]
+name = "picorv32_smoke"
+required-features = ["jit"]
+
+[[example]]
+name = "picorv32_specialize"
+required-features = ["jit"]
+
+[[example]]
+name = "picorv32_tabulate"
+required-features = ["jit"]
+
+[[example]]
+name = "rebalance_check"
+required-features = ["jit"]
+
+[[example]]
+name = "settle_cone_probe"
+required-features = ["jit"]
+
+[[example]]
+name = "signed_check"
+required-features = ["jit"]
+
+[[example]]
+name = "simd_jit_batch_bench"
+required-features = ["jit"]
+
+[[example]]
+name = "sparse_mem"
+required-features = ["jit"]
+
+[[example]]
+name = "sv_cpu_bench"
+required-features = ["jit"]
+
+[[example]]
+name = "tick_db_check"
+required-features = ["jit"]
+
+[[example]]
+name = "tiered_jit"
+required-features = ["jit"]
+
+[[example]]
+name = "worksteal_jit"
+required-features = ["jit"]
+
+[[example]]
+name = "zerocopy_jit"
+required-features = ["jit"]
+
 [dev-dependencies]
+tempfile = "3"
 rrtl-sv-frontend = { path = "../rrtl-sv-frontend" }
 rrtl-riscv-asm = { path = "../rrtl-riscv-asm" }

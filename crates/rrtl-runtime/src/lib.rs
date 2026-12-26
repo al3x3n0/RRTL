@@ -12,7 +12,7 @@ use rrtl_core::{compile, CompiledDesign, CompiledInstance, CompiledModule, Desig
 use rrtl_gpu_sim::{GpuBatchOptions, GpuBatchSimulator};
 use rrtl_ir::{BitType, Diagnostic, ErrorReport, Expr, Signal, SignalInfo, SignalKind, Width};
 use rrtl_sim_ir::{
-    final_limb_mask, limbs, lower_to_packed_program, JitCpuSimulator, PackedProgram,
+    final_limb_mask, limbs, lower_to_packed_program, PackedProgram,
     PackedSimulator, PackedSimulatorStorage, PackedSliceGroup, PartitionedSimulator,
     SimdCpuSimulator, SingleLaneMachineSimulator,
 };
@@ -33,8 +33,6 @@ pub enum RuntimeBackend {
     PackedCpu,
     /// Execute the packed simulation machine with the host SIMD CPU backend.
     SimdCpu,
-    /// Execute the packed simulation machine with the CPU JIT backend.
-    JitCpu,
     /// Execute the packed simulation machine with the `rrtl-gpu-sim` wgpu backend.
     Gpu(GpuBatchOptions),
 }
@@ -76,15 +74,6 @@ impl RuntimeWorker {
             id: id.into(),
             node: "localhost".to_string(),
             backend: RuntimeBackend::SimdCpu,
-            lanes,
-        }
-    }
-
-    pub fn local_jit_cpu(id: impl Into<String>, lanes: usize) -> Self {
-        Self {
-            id: id.into(),
-            node: "localhost".to_string(),
-            backend: RuntimeBackend::JitCpu,
             lanes,
         }
     }
@@ -1879,9 +1868,6 @@ impl LocalRuntimeWorkerService {
             }
             RuntimeBackend::SimdCpu => {
                 RuntimeEngine::SimdCpu(SimdCpuSimulator::new(program, init.shard.lanes)?)
-            }
-            RuntimeBackend::JitCpu => {
-                RuntimeEngine::JitCpu(JitCpuSimulator::new(program, init.shard.lanes)?)
             }
             RuntimeBackend::Gpu(options) => {
                 RuntimeEngine::Gpu(GpuBatchSimulator::new_from_compiled_with_options(
@@ -6847,9 +6833,6 @@ impl DistributedRuntime {
                 RuntimeBackend::SimdCpu => {
                     RuntimeEngine::SimdCpu(SimdCpuSimulator::new(program.clone(), lanes)?)
                 }
-                RuntimeBackend::JitCpu => {
-                    RuntimeEngine::JitCpu(JitCpuSimulator::new(program.clone(), lanes)?)
-                }
                 RuntimeBackend::Gpu(options) => RuntimeEngine::Gpu(
                     GpuBatchSimulator::new_with_options(design, module_name, lanes, options)?,
                 ),
@@ -7786,7 +7769,6 @@ enum RuntimeEngine {
     ScalarCpu(SingleLaneMachineSimulator),
     PackedCpu(PackedSimulator),
     SimdCpu(SimdCpuSimulator),
-    JitCpu(JitCpuSimulator),
     Gpu(GpuBatchSimulator),
     Worker(Box<dyn RuntimeShardClient + Send>),
 }
@@ -7808,7 +7790,6 @@ impl RuntimeEngine {
             Self::ScalarCpu(_)
             | Self::PackedCpu(_)
             | Self::SimdCpu(_)
-            | Self::JitCpu(_)
             | Self::Gpu(_) => Ok(RuntimeShardHealth {
                 shard: expected.clone(),
                 status: RuntimeShardHealthStatus::Healthy,
@@ -7834,7 +7815,6 @@ impl RuntimeEngine {
             Self::ScalarCpu(sim) => Ok(sim.snapshot_storage()),
             Self::PackedCpu(sim) => Ok(sim.snapshot_storage()),
             Self::SimdCpu(sim) => Ok(sim.snapshot_storage()),
-            Self::JitCpu(sim) => Ok(sim.snapshot_storage()),
             Self::Gpu(sim) => sim.snapshot_storage(),
             Self::Worker(client) => {
                 let worker_id = client.worker_id().to_string();
@@ -7854,7 +7834,6 @@ impl RuntimeEngine {
             Self::ScalarCpu(sim) => sim.restore_storage(storage),
             Self::PackedCpu(sim) => sim.restore_storage(storage),
             Self::SimdCpu(sim) => sim.restore_storage(storage),
-            Self::JitCpu(sim) => sim.restore_storage(storage),
             Self::Gpu(sim) => sim.restore_storage(storage),
             Self::Worker(client) => {
                 let worker_id = client.worker_id().to_string();
@@ -7889,7 +7868,6 @@ impl RuntimeEngine {
             }
             Self::PackedCpu(sim) => sim.set_signal(signal, values),
             Self::SimdCpu(sim) => sim.set_signal(signal, values),
-            Self::JitCpu(sim) => sim.set_signal(signal, values),
             Self::Gpu(sim) => {
                 let values = values
                     .iter()
@@ -7920,7 +7898,6 @@ impl RuntimeEngine {
             Self::ScalarCpu(sim) => sim.set_signal_limbs(signal, values),
             Self::PackedCpu(sim) => sim.set_signal_limbs(signal, values),
             Self::SimdCpu(sim) => sim.set_signal_limbs(signal, values),
-            Self::JitCpu(sim) => sim.set_signal_limbs(signal, values),
             Self::Gpu(sim) => sim.set_input_limbs(signal, values),
             Self::Worker(client) => {
                 let worker_id = client.worker_id().to_string();
@@ -7938,7 +7915,6 @@ impl RuntimeEngine {
             Self::ScalarCpu(sim) => Ok(vec![sim.get_signal(signal)?]),
             Self::PackedCpu(sim) => sim.get_signal(signal),
             Self::SimdCpu(sim) => sim.get_signal(signal),
-            Self::JitCpu(sim) => sim.get_signal(signal),
             Self::Gpu(sim) => Ok(sim
                 .get_signal_limbs(signal)?
                 .into_iter()
@@ -7957,7 +7933,6 @@ impl RuntimeEngine {
             Self::ScalarCpu(sim) => sim.get_signal_limbs(signal),
             Self::PackedCpu(sim) => sim.get_signal_limbs(signal),
             Self::SimdCpu(sim) => sim.get_signal_limbs(signal),
-            Self::JitCpu(sim) => sim.get_signal_limbs(signal),
             Self::Gpu(sim) => sim.get_signal_limbs(signal),
             Self::Worker(client) => {
                 let worker_id = client.worker_id().to_string();
@@ -7978,7 +7953,6 @@ impl RuntimeEngine {
             Self::ScalarCpu(sim) => sim.set_memory_limbs(memory, values),
             Self::PackedCpu(sim) => sim.set_memory_limbs(memory, values),
             Self::SimdCpu(sim) => sim.set_memory_limbs(memory, values),
-            Self::JitCpu(sim) => sim.set_memory_limbs(memory, values),
             Self::Gpu(sim) => sim.set_memory_limbs(memory, values),
             Self::Worker(client) => {
                 let worker_id = client.worker_id().to_string();
@@ -7996,7 +7970,6 @@ impl RuntimeEngine {
             Self::ScalarCpu(sim) => sim.get_memory_limbs(memory),
             Self::PackedCpu(sim) => sim.get_memory_limbs(memory),
             Self::SimdCpu(sim) => sim.get_memory_limbs(memory),
-            Self::JitCpu(sim) => sim.get_memory_limbs(memory),
             Self::Gpu(sim) => sim.get_memory_limbs(memory),
             Self::Worker(client) => {
                 let worker_id = client.worker_id().to_string();
@@ -8022,10 +7995,6 @@ impl RuntimeEngine {
                 sim.eval_combinational()?;
                 Ok(())
             }
-            Self::JitCpu(sim) => {
-                sim.eval_combinational()?;
-                Ok(())
-            }
             Self::Gpu(sim) => sim.eval_combinational(),
             Self::Worker(client) => {
                 let worker_id = client.worker_id().to_string();
@@ -8048,10 +8017,6 @@ impl RuntimeEngine {
                 sim.tick()?;
                 Ok(())
             }
-            Self::JitCpu(sim) => {
-                sim.tick()?;
-                Ok(())
-            }
             Self::Gpu(sim) => sim.tick(),
             Self::Worker(client) => {
                 let worker_id = client.worker_id().to_string();
@@ -8071,10 +8036,6 @@ impl RuntimeEngine {
                 Ok(())
             }
             Self::SimdCpu(sim) => {
-                sim.tick_many(steps)?;
-                Ok(())
-            }
-            Self::JitCpu(sim) => {
                 sim.tick_many(steps)?;
                 Ok(())
             }

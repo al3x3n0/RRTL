@@ -332,3 +332,8 @@ fn sv_module_hierarchy() {
         30,
     );
 }
+
+#[test]
+fn crc32_full_byte_recurrence() {
+    validate("crc32", include_str!("../../../bench/sv/crc32.sv"), "crc32", 64);
+}

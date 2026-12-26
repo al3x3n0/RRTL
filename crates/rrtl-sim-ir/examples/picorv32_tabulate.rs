@@ -6,14 +6,6 @@
 //! for the JIT where collapsing the ~48-deep decode chain should pay (the AOT's
 //! clang already schedules it; cf. the mux-rebalance JIT-win/AOT-loss).
 //! Build: cargo run --release --features jit -p rrtl-sim-ir --example picorv32_tabulate -- [N] [KEY_MAX]
-fn main() {
-    #[cfg(not(feature = "jit"))]
-    println!("build with --features jit");
-    #[cfg(feature = "jit")]
-    run();
-}
-
-#[cfg(feature = "jit")]
 struct Io {
     clk: usize,
     resetn: usize,
@@ -26,30 +18,23 @@ struct Io {
     trap: usize,
 }
 
-#[cfg(feature = "jit")]
 struct RunResult {
     bus: Vec<(u32, u32, u32)>,
     secs: f64,
     trap: u64,
 }
 
-/// Run picorv32 from reset for `cycles` on a JIT engine; if `rom` is set, load
-/// it into the tabulated ROM memory before running. Times only the cycle loop.
-#[cfg(feature = "jit")]
+/// Run picorv32 from reset. Only the cycle loop is timed.
 fn run_pico(
     machine: &rrtl_sim_ir::PackedMachineProgram,
     io: &Io,
     prog: &[u32],
     cycles: usize,
-    rom: Option<(usize, &[u128])>,
 ) -> RunResult {
     use rrtl_sim_ir::jit::JitSimulator;
     use std::time::Instant;
 
     let mut jit = JitSimulator::compile(machine).expect("jit compile");
-    if let Some((idx, data)) = rom {
-        jit.set_memory(idx, data);
-    }
     let mut mem = vec![0u32; 8192];
     mem[..prog.len()].copy_from_slice(prog);
     let mut bus = Vec::new();
@@ -94,15 +79,14 @@ fn run_pico(
     RunResult { bus, secs: t.elapsed().as_secs_f64(), trap: jit.get_signal(io.trap) }
 }
 
-#[cfg(feature = "jit")]
-fn run() {
+fn main() {
     use rrtl_sim_ir::tabulate::tabulate_decode_program;
     use rrtl_sim_ir::{lower_to_machine_program, lower_to_packed_program};
     use rrtl_sv_frontend::import_sv;
     use std::time::Instant;
 
     let cycles: usize = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(2_000_000);
-    let key_max: u32 = std::env::args().nth(2).and_then(|a| a.parse().ok()).unwrap_or(20);
+    let key_max: u32 = std::env::args().nth(2).and_then(|a| a.parse().ok()).unwrap_or(23);
 
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/sv/picorv32.v");
     let src = std::fs::read_to_string(path).expect("read picorv32.v");
@@ -154,8 +138,7 @@ fn run() {
     let (tab, stats) = tabulate_decode_program(&machine, key_max);
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
     let Some(stats) = stats else {
-        println!("no tabulation group found (key_max={key_max})");
-        return;
+        panic!("no decode ROM generated with key_max={key_max}");
     };
 
     println!("picorv32 decoder tabulation (Cranelift JIT)");
@@ -171,20 +154,21 @@ fn run() {
         stats.instrs_before as i64 - stats.instrs_after as i64);
     println!("  ROM build time : {build_ms:.0} ms\n");
 
-    let rom = (stats.rom_mem_index, stats.rom_data.as_slice());
-    // Interleaved best-of-3 for a shared thermal profile.
-    let bench = |m: &rrtl_sim_ir::PackedMachineProgram, r: Option<(usize, &[u128])>| -> RunResult {
-        let mut best = run_pico(m, &io, &prog, cycles, r);
-        for _ in 0..2 {
-            let x = run_pico(m, &io, &prog, cycles, r);
-            if x.secs < best.secs {
-                best = x;
-            }
+    // Alternate order. Every repeat has to agree, including slower runs.
+    let mut g = run_pico(&machine, &io, &prog, cycles);
+    let mut s = run_pico(&tab, &io, &prog, cycles);
+    for reverse in [true, false] {
+        let order = if reverse {
+            [(&tab, &mut s), (&machine, &mut g)]
+        } else {
+            [(&machine, &mut g), (&tab, &mut s)]
+        };
+        for (m, best) in order {
+            let replay = run_pico(m, &io, &prog, cycles);
+            assert!(replay.bus == best.bus && replay.trap == best.trap, "unstable replay");
+            best.secs = best.secs.min(replay.secs);
         }
-        best
-    };
-    let g = bench(&machine, None);
-    let s = bench(&tab, Some(rom));
+    }
     let bit_exact = g.bus == s.bus && g.trap == s.trap;
     if !bit_exact {
         println!("  trace lens: plain {} tab {}; traps {} {}", g.bus.len(), s.bus.len(), g.trap, s.trap);
@@ -205,5 +189,6 @@ fn run() {
     println!("  tabulated JIT  : {:.2} Mcyc/s   =>  {:.2}x", cycles as f64 / s.secs / 1e6, g.secs / s.secs);
     println!("  bus-trace bit-exact (plain == tabulated): {}", if bit_exact { "YES" } else { "NO — MISMATCH" });
     assert!(bit_exact, "tabulated JIT diverged from plain JIT");
-    assert!(result.is_some(), "workload did not store its result");
+    assert_eq!(g.trap, 0, "workload trapped");
+    assert_eq!(result, Some(495_000), "expected 100 repetitions of sum(0..100)");
 }

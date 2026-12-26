@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use rrtl_ir::{Diagnostic, ErrorReport};
 
 use crate::activity::expr_direct_reads;
+use crate::native::{clock_bits, post_tick_settle_mask, trivial_output_aliases};
 use crate::{
     PackedBlock, PackedEffect, PackedExpr, PackedExprKind, PackedInstrKind, PackedMachineProgram,
     PackedOp, PackedProgram, PackedValueId,
@@ -102,8 +103,7 @@ pub struct JitSimulator {
     /// the input ports from `in_ptr` and stores the output ports to `out_ptr`, all
     /// in one native call.
     run_fn: extern "C" fn(*mut i64, *const i64, *mut i64, i64),
-    /// `settle(state)` — the deferred post-commit combinational pass (no-op in
-    /// activity mode, which settles inside its own tick).
+    /// Refresh combinational signals without advancing the clock.
     settle_fn: extern "C" fn(*mut i64),
     /// `tick_db(cur, nxt)` — the double-buffered (zero-copy) cycle body: register
     /// reads from `cur`, comb/inputs and all writes to `nxt`. For shared-state
@@ -117,6 +117,10 @@ pub struct JitSimulator {
     /// Whether the in-memory combinational signals are stale (a tick committed
     /// registers without re-settling). Cleared by [`Self::settle`].
     comb_dirty: bool,
+    /// Host writes invalidate even aliases refreshed cheaply at commit.
+    host_dirty: bool,
+    has_async_reset: bool,
+    activity_seen: Option<usize>,
     /// Per-signal: true if the signal is combinationally driven, so reading it
     /// requires a settle when `comb_dirty`. Registers/inputs are false (their
     /// stored value is already correct after a tick).
@@ -125,6 +129,7 @@ pub struct JitSimulator {
     /// Byte offset and depth of each memory in `state` (for [`Self::set_memory`]).
     mem_base: Vec<usize>,
     mem_depth: Vec<usize>,
+    mem_width: Vec<u32>,
     widths: Vec<u32>,
     input_idx: Vec<usize>,
     output_idx: Vec<usize>,
@@ -176,22 +181,7 @@ impl JitSimulator {
         is_reg_override: Option<&[bool]>,
     ) -> Result<Self, ErrorReport> {
         let source = &machine.source;
-        for s in &source.signals {
-            if s.layout.width > 128 {
-                return Err(jit_err(format!(
-                    "JIT supports signals ≤ 128 bits; `{}` is {} bits",
-                    s.name, s.layout.width
-                )));
-            }
-        }
-        for mem in &source.memories {
-            if mem.data_layout.width > 128 {
-                return Err(jit_err(format!(
-                    "JIT supports memory data ≤ 128 bits; `{}` is {} bits",
-                    mem.name, mem.data_layout.width
-                )));
-            }
-        }
+        crate::validate_single_lane_widths(source, machine)?;
         let widths: Vec<u32> = source.signals.iter().map(|s| s.layout.width).collect();
         let num_signals = source.signals.len();
 
@@ -227,7 +217,6 @@ impl JitSimulator {
             mem.data_width.push(m.data_layout.width);
             total_mem += m.depth;
         }
-        let (saved_mem_base, saved_mem_depth) = (mem.base.clone(), mem.depth.clone());
         let mut state_len = (num_signals + total_mem) * 2; // i64 count (2 per slot)
 
         // Activity mode reserves a control + snapshot region after signals+memory:
@@ -261,6 +250,9 @@ impl JitSimulator {
         let mut input_names = Vec::new();
         let mut output_names = Vec::new();
         for (i, s) in source.signals.iter().enumerate() {
+            if s.owner_path != source.top {
+                continue;
+            }
             match s.kind {
                 crate::PackedSignalKind::Input => {
                     input_idx.push(i);
@@ -289,17 +281,7 @@ impl JitSimulator {
         // Multi-clock: assign each distinct register clock a bit in the
         // `tick_clocked` mask, and map each clocked register's dst to that bit
         // (for the per-register commit select). ≤64 clocks (one i64 mask).
-        let mut clock_ids: Vec<usize> = machine
-            .source
-            .reg_clocks
-            .values()
-            .chain(machine.source.mem_clocks.values())
-            .copied()
-            .collect();
-        clock_ids.sort_unstable();
-        clock_ids.dedup();
-        let clock_bit: HashMap<usize, u32> =
-            clock_ids.iter().take(64).enumerate().map(|(i, &c)| (c, i as u32)).collect();
+        let clock_bit = clock_bits(machine)?;
         let reg_clock_bit: HashMap<usize, u32> = machine
             .source
             .reg_clocks
@@ -318,7 +300,7 @@ impl JitSimulator {
         let tick_many_id = define_fn(&mut module, "tick_many", 2, |b, p| {
             let (state_ptr, n) = (p[0], p[1]);
             emit_loop(b, n, |b, _i| match act_ref {
-                Some(lay) => emit_activity_tick(b, state_ptr, source, &widths, &mem, lay, counters),
+                Some(lay) => emit_activity_tick(b, state_ptr, machine, &is_reg, &widths, &mem, lay, counters),
                 None => emit_tick_body(b, state_ptr, state_ptr, &is_reg, machine, &widths, &mem, false, None),
             })?;
             b.ins().return_(&[]);
@@ -355,8 +337,12 @@ impl JitSimulator {
         // before reading a combinational signal after `tick_many`.
         let settle_id = define_fn(&mut module, "settle", 1, |b, p| {
             let state_ptr = p[0];
-            if act_ref.is_none() {
-                emit_post_settle(b, state_ptr, state_ptr, &is_reg, machine, &widths, &mem)?;
+            emit_post_settle(b, state_ptr, state_ptr, &is_reg, machine, &widths, &mem)?;
+            // This pass bypasses the activity snapshots. A later tick must
+            // recompute even if inputs return to their previous values.
+            if let Some(layout) = act_ref {
+                let zero = b.ins().iconst(I64, 0);
+                b.ins().store(MemFlags::trusted(), zero, state_ptr, layout.seen_off);
             }
             b.ins().return_(&[]);
             Ok(())
@@ -366,27 +352,27 @@ impl JitSimulator {
         // from in_ptr[i*nin..], run the cycle, store output ports to out_ptr[i*nout..].
         let run_id = define_fn(&mut module, "run_trace", 4, |b, p| {
             let (state_ptr, in_ptr, out_ptr, n) = (p[0], p[1], p[2], p[3]);
-            let in_idx = input_idx.clone();
-            let out_idx = output_idx.clone();
             let widths_ref = &widths;
-            emit_loop(b, n, move |b, i| {
+            emit_loop(b, n, |b, i| {
                 // load inputs: state[in_idx[k]] = in_ptr[i*nin + k]
                 let base = b.ins().imul_imm(i, nin as i64);
-                for (k, &sidx) in in_idx.iter().enumerate() {
+                for (k, &sidx) in input_idx.iter().enumerate() {
                     let off = b.ins().iadd_imm(base, k as i64);
                     let byte = b.ins().ishl_imm(off, 3);
                     let ptr = b.ins().iadd(in_ptr, byte);
                     let v = b.ins().load(I64, MemFlags::trusted(), ptr, 0);
-                    let m = mask_to(b, v, widths_ref[sidx]);
+                    // The trace ABI supplies a u64, also for a wider port.
+                    let m = mask_to(b, v, widths_ref[sidx].min(64));
+                    let m = promote(b, m, 64, widths_ref[sidx]);
                     b.ins().store(MemFlags::trusted(), m, state_ptr, (sidx * 16) as i32);
                 }
                 match act_ref {
-                    Some(lay) => emit_activity_tick(b, state_ptr, source, widths_ref, &mem, lay, counters)?,
+                    Some(lay) => emit_activity_tick(b, state_ptr, machine, &is_reg, widths_ref, &mem, lay, counters)?,
                     None => emit_tick_body(b, state_ptr, state_ptr, &is_reg, machine, widths_ref, &mem, true, None)?,
                 }
                 // store outputs: out_ptr[i*nout + k] = state[out_idx[k]]
                 let obase = b.ins().imul_imm(i, nout as i64);
-                for (k, &sidx) in out_idx.iter().enumerate() {
+                for (k, &sidx) in output_idx.iter().enumerate() {
                     let v = b.ins().load(I64, MemFlags::trusted(), state_ptr, (sidx * 16) as i32);
                     let off = b.ins().iadd_imm(obase, k as i64);
                     let byte = b.ins().ishl_imm(off, 3);
@@ -411,34 +397,18 @@ impl JitSimulator {
         let tick_clocked_fn: extern "C" fn(*mut i64, i64) =
             unsafe { mem::transmute(module.get_finalized_function(tick_clocked_id)) };
 
-        // A signal needs a settle before observation iff it is combinationally
-        // driven (written in the comb / async-reset-comb streams). Registers
-        // (clocked-only) and inputs already hold their correct value after tick.
-        let mut needs_settle = vec![false; num_signals];
-        for block in [&machine.streams.async_reset_comb, &machine.streams.comb] {
-            for packet in &block.packets {
-                for effect in &packet.effects {
-                    match effect {
-                        PackedEffect::StoreSignal { dst, .. }
-                        | PackedEffect::CaptureReg { dst, .. } => {
-                            if *dst < num_signals {
-                                needs_settle[*dst] = true;
-                            }
-                        }
-                        PackedEffect::MemoryWrite { .. } => {}
-                    }
-                }
-            }
+        let mut state = vec![0i64; state_len];
+        let mut write_slot = |slot: usize, value: u128| {
+            state[slot] = value as i64;
+            state[slot + 1] = (value >> 64) as i64;
+        };
+        for &(index, value) in &source.initial.registers {
+            write_slot(index * 2, value);
         }
-        // Trivial register/input-aliased outputs are refreshed at commit (see
-        // emit_tick_body), so they need no settle to observe.
-        for (dst, _) in trivial_output_aliases(machine) {
-            if dst < num_signals {
-                needs_settle[dst] = false;
-            }
+        for (memory, addr, value) in source.initial.memory_values() {
+            write_slot(mem.base[memory] / 8 + addr * 2, value);
         }
-
-        Ok(Self {
+        let mut sim = Self {
             _module: module,
             tick_many_fn,
             run_fn,
@@ -446,18 +416,24 @@ impl JitSimulator {
             tick_db_fn,
             tick_clocked_fn,
             clock_bit,
-            comb_dirty: false,
-            needs_settle,
-            state: vec![0i64; state_len],
-            mem_base: saved_mem_base,
-            mem_depth: saved_mem_depth,
+            comb_dirty: true,
+            host_dirty: true,
+            has_async_reset: !machine.streams.async_reset_comb.packets.is_empty(),
+            activity_seen: act_ref.map(|layout| layout.seen_off as usize / 8),
+            needs_settle: post_tick_settle_mask(machine),
+            state,
+            mem_base: mem.base,
+            mem_depth: mem.depth,
+            mem_width: mem.data_width,
             widths,
             input_idx,
             output_idx,
             input_names,
             output_names,
             activity: activity_idx,
-        })
+        };
+        sim.settle();
+        Ok(sim)
     }
 
     /// Fraction of guarded cone-evaluations skipped so far (activity mode only).
@@ -480,11 +456,19 @@ impl JitSimulator {
         let v = value & mask128(self.widths[index]);
         self.state[index * 2] = v as u64 as i64;
         self.state[index * 2 + 1] = (v >> 64) as u64 as i64;
+        // A guarded next-state calculation assumes its previous result is
+        // still in the destination register. A direct host write breaks that.
+        if let Some(seen) = self.activity_seen {
+            if !self.input_idx.contains(&index) {
+                self.state[seen] = 0;
+            }
+        }
+        self.host_write();
     }
     pub fn get_signal_u128(&mut self, index: usize) -> u128 {
         // A combinational signal may be stale after a `tick_many` (whose
         // post-commit settle is deferred); settle on demand before reading it.
-        if self.comb_dirty && self.needs_settle[index] {
+        if self.comb_dirty && (self.host_dirty || self.needs_settle[index]) {
             self.settle();
         }
         let lo = self.state[index * 2] as u64 as u128;
@@ -509,6 +493,11 @@ impl JitSimulator {
         &self.state
     }
     pub fn state_words_mut(&mut self) -> &mut [i64] {
+        self.comb_dirty = true;
+        self.host_dirty = true;
+        if let Some(seen) = self.activity_seen {
+            self.state[seen] = 0;
+        }
         &mut self.state
     }
     /// Load a memory's contents (entry `k` ← `words[k]`), e.g. to preload a CPU's
@@ -519,9 +508,11 @@ impl JitSimulator {
         let depth = self.mem_depth[mem_index];
         let w0 = base / 8; // i64 index of entry 0 (16-byte slots ⇒ 2 i64 each)
         for (k, &word) in words.iter().enumerate().take(depth) {
+            let word = word & mask128(self.mem_width[mem_index]);
             self.state[w0 + k * 2] = word as i64;
             self.state[w0 + k * 2 + 1] = (word >> 64) as i64;
         }
+        self.host_write();
     }
     /// i64 index in [`state_words`] of memory `mem_index` entry 0 (entries are 2
     /// i64 apart), for writing program RAM directly into a batch state buffer.
@@ -542,56 +533,92 @@ impl JitSimulator {
     /// swaps `cur`/`nxt` after all partitions. `cur`/`nxt` must each be
     /// `state_words().len()`-long; the JIT's own `state` is unused in this mode.
     pub fn tick_db(&self, cur: &[i64], nxt: &mut [i64]) {
+        assert!(cur.len() >= self.state.len(), "short current state buffer");
+        assert!(nxt.len() >= self.state.len(), "short next state buffer");
         (self.tick_db_fn)(cur.as_ptr(), nxt.as_mut_ptr());
     }
 
-    /// Raw-pointer form of [`tick_db`] for PARALLEL partitioned execution: many
-    /// partitions can run concurrently on the same shared `cur`/`nxt` buffers.
-    /// `cur` is read-only (shared freely); writes go to disjoint register slots of
-    /// `nxt` so the JIT'd stores never collide.
+    /// Advance independent state buffers with one compiled design. Each buffer
+    /// starts as a copy of [`Self::state_words`]. Calls may run concurrently.
+    /// The returned closure borrows the compiled code and settles outputs after
+    /// the last edge so callers can inspect any signal directly.
+    pub fn batch_ticker(&self) -> impl Fn(&mut [i64], usize) + Copy + Send + Sync + '_ {
+        let words = self.state.len();
+        let tick = self.tick_many_fn;
+        let settle = self.settle_fn;
+        let seen = self.activity_seen;
+        move |state, steps| {
+            assert_eq!(state.len(), words, "wrong batch state length");
+            if steps == 0 {
+                return;
+            }
+            // The caller can change inputs, registers and memory between runs.
+            if let Some(index) = seen {
+                state[index] = 0;
+            }
+            tick(state.as_mut_ptr(), i64::try_from(steps).expect("too many JIT cycles"));
+            settle(state.as_mut_ptr());
+        }
+    }
+
+    /// Raw form of [`Self::tick_db`].
     ///
     /// # Safety
-    /// The caller must guarantee no two concurrent calls write overlapping `nxt`
-    /// slots — true when partitions own disjoint registers and the design has no
-    /// replicated combinational state written to shared slots.
+    /// Supply two disjoint, aligned buffers of at least `self.state_words().len()`
+    /// initialized words. Concurrent calls may share `cur`. Writes to `nxt` must
+    /// be exclusive, including combinational and temporary state.
     pub unsafe fn tick_db_raw(&self, cur: *const i64, nxt: *mut i64) {
         (self.tick_db_fn)(cur, nxt);
     }
 
-    /// The raw `tick_db` function pointer. Function pointers are `Send`/`Sync` (the
-    /// owning `JitSimulator` is not), so a parallel runner can collect these and
-    /// dispatch partitions across a thread pool — the JIT keeps the code alive.
-    pub fn tick_db_fn_ptr(&self) -> extern "C" fn(*const i64, *mut i64) {
+    /// Raw double-buffered entry point. The caller must keep this simulator
+    /// alive and uphold the buffer requirements of [`Self::tick_db_raw`].
+    pub fn tick_db_fn_ptr(&self) -> unsafe extern "C" fn(*const i64, *mut i64) {
         self.tick_db_fn
     }
 
-    /// The `tick_many(state, n)` function pointer. With one compiled design and many
-    /// independent per-instance state buffers (one per stimulus/seed), a *bulk-
-    /// synchronous* batch runner can advance each buffer N cycles on its own core
-    /// with NO per-cycle synchronization — the reentrant code only touches the state
-    /// pointer it's given. The buffer length is [`state_words`]`().len()`.
-    pub fn tick_many_fn_ptr(&self) -> extern "C" fn(*mut i64, i64) {
+    /// Raw multi-cycle entry point. Prefer [`Self::batch_ticker`] for Rust batches.
+    /// The caller must keep this simulator alive, pass a positive cycle count
+    /// and supply an exclusively owned, aligned and initialized buffer of at least
+    /// `self.state_words().len()` words in this design's layout. Outputs may still
+    /// need a combinational settle after the last commit.
+    pub fn tick_many_fn_ptr(&self) -> unsafe extern "C" fn(*mut i64, i64) {
         self.tick_many_fn
     }
 
-    /// Run the deferred post-commit combinational settle if pending.
+    fn host_write(&mut self) {
+        self.comb_dirty = true;
+        self.host_dirty = true;
+        // An entire reset pulse can occur between reads or clock edges.
+        if self.has_async_reset {
+            self.settle();
+        }
+    }
+
     fn settle(&mut self) {
         if self.comb_dirty {
             (self.settle_fn)(self.state.as_mut_ptr());
             self.comb_dirty = false;
+            self.host_dirty = false;
         }
     }
 
     pub fn tick(&mut self) {
-        (self.tick_many_fn)(self.state.as_mut_ptr(), 1);
-        self.comb_dirty = true;
+        self.tick_many(1);
     }
 
-    /// Run `n` cycles in a single native call (no per-cycle Rust). Inputs must be
-    /// set beforehand (or held).
+    /// Run `n` cycles in a single native call, holding inputs constant.
     pub fn tick_many(&mut self, n: usize) {
-        (self.tick_many_fn)(self.state.as_mut_ptr(), n as i64);
-        self.comb_dirty = true;
+        if n == 0 {
+            return;
+        }
+        let cycles = i64::try_from(n).expect("too many JIT cycles");
+        (self.tick_many_fn)(self.state.as_mut_ptr(), cycles);
+        self.comb_dirty = self.activity_seen.is_none();
+        self.host_dirty = false;
+        if self.has_async_reset {
+            self.settle();
+        }
     }
 
     /// Advance one cycle, gating register commits by clock (multi-clock).
@@ -599,7 +626,7 @@ impl JitSimulator {
     /// step; registers on other clocks hold. Single-step (the active set varies
     /// per cycle), so call once per cycle with the schedule. With every clock
     /// listed it is identical to [`Self::tick`]. Unclocked registers always
-    /// commit. (Memory writes are not yet clock-gated — register domains only.)
+    /// commit. Memory writes are gated by the corresponding write clock.
     pub fn tick_clocked(&mut self, active_clocks: &[usize]) {
         let mut mask = 0i64;
         for &clk in active_clocks {
@@ -608,7 +635,14 @@ impl JitSimulator {
             }
         }
         (self.tick_clocked_fn)(self.state.as_mut_ptr(), mask);
+        if let Some(seen) = self.activity_seen {
+            self.state[seen] = 0;
+        }
         self.comb_dirty = true;
+        self.host_dirty = false;
+        if self.has_async_reset {
+            self.settle();
+        }
     }
 
     /// Port names in the order [`run_trace`] expects/produces them.
@@ -629,11 +663,16 @@ impl JitSimulator {
     /// The baked harness: drive `cycles` cycles of stimulus and capture every
     /// output, in ONE native call. `inputs` is row-major `[cycle][input_port]`
     /// (length `cycles * input_ports().len()`); returns row-major
-    /// `[cycle][output_port]`.
+    /// `[cycle][output_port]`. Ports wider than 64 bits receive zero-extended
+    /// inputs and return only the low 64 bits. Use the u128 API for full width.
     pub fn run_trace(&mut self, inputs: &[u64], cycles: usize) -> Vec<u64> {
-        assert_eq!(inputs.len(), cycles * self.input_idx.len(), "input buffer size");
+        assert_eq!(Some(inputs.len()), cycles.checked_mul(self.input_idx.len()), "input buffer size");
+        if cycles == 0 {
+            return Vec::new();
+        }
         let in_i64: Vec<i64> = inputs.iter().map(|&v| v as i64).collect();
-        let mut out = vec![0i64; cycles * self.output_idx.len()];
+        let out_len = cycles.checked_mul(self.output_idx.len()).expect("output buffer size");
+        let mut out = vec![0i64; out_len];
         (self.run_fn)(
             self.state.as_mut_ptr(),
             in_i64.as_ptr(),
@@ -641,6 +680,7 @@ impl JitSimulator {
             cycles as i64,
         );
         self.comb_dirty = false; // run_trace settles each cycle internally
+        self.host_dirty = false;
         out.iter().map(|&v| v as u64).collect()
     }
 }
@@ -760,50 +800,6 @@ fn emit_tick_body(
         }
     }
     Ok(())
-}
-
-/// Output ports whose only combinational driver is a trivial copy of a register
-/// or input (`out = reg`/`out = in`). Such a port can be refreshed at register-
-/// commit time instead of via a full combinational settle, so it needs no settle
-/// to observe after `tick_many`. Returns `(dst_signal, src_signal)` pairs.
-fn trivial_output_aliases(machine: &PackedMachineProgram) -> Vec<(usize, usize)> {
-    let source = &machine.source;
-    let kind = |idx: usize| source.signals.get(idx).map(|s| s.kind);
-    let is_stable = |idx: usize| {
-        matches!(kind(idx), Some(crate::PackedSignalKind::Reg) | Some(crate::PackedSignalKind::Input))
-    };
-    let mut store_count: HashMap<usize, usize> = HashMap::new();
-    let mut alias: HashMap<usize, usize> = HashMap::new();
-    for block in [&machine.streams.async_reset_comb, &machine.streams.comb] {
-        // value-ids flow across packets within a block, so map copies block-wide.
-        let mut copy_src: HashMap<usize, usize> = HashMap::new();
-        for packet in &block.packets {
-            for instr in &packet.instrs {
-                if let PackedInstrKind::Signal(src) = instr.kind {
-                    copy_src.insert(instr.dst.0, src);
-                }
-            }
-        }
-        for packet in &block.packets {
-            for effect in &packet.effects {
-                if let PackedEffect::StoreSignal { dst, value } = effect {
-                    *store_count.entry(*dst).or_default() += 1;
-                    if kind(*dst) == Some(crate::PackedSignalKind::Output) {
-                        if let Some(&src) = copy_src.get(&value.0) {
-                            if is_stable(src) {
-                                alias.insert(*dst, src);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // Only single-driver outputs are safe to relocate.
-    alias
-        .into_iter()
-        .filter(|(dst, _)| store_count.get(dst) == Some(&1))
-        .collect()
 }
 
 /// Settle the combinational streams (the post-commit observability pass).
@@ -1568,39 +1564,6 @@ fn emit_next_value(
     })
 }
 
-/// A memory write (tick_commit): branch-free clamp+select to the addressed entry.
-fn emit_mem_write(
-    b: &mut FunctionBuilder,
-    state_ptr: Value,
-    memory: usize,
-    enable: &PackedExpr,
-    addr: &PackedExpr,
-    data: &PackedExpr,
-    mem: &MemLayout,
-    widths: &[u32],
-) -> Result<(), ErrorReport> {
-    let depth = mem.depth[memory];
-    if depth == 0 {
-        return Ok(());
-    }
-    let en = emit_expr(b, state_ptr, enable, widths, mem)?;
-    let a0 = emit_expr(b, state_ptr, addr, widths, mem)?;
-    let a = promote(b, a0, addr.ty.width, 64);
-    let d = emit_expr(b, state_ptr, data, widths, mem)?;
-    let dw = mem.data_width[memory];
-    let ptr = mem_elem_ptr(b, state_ptr, mem.base[memory], depth, a);
-    let current = b.ins().load(val_ty(dw), MemFlags::trusted(), ptr, 0);
-    let en_bit = b.ins().band_imm(en, 1);
-    let en_b = b.ins().icmp_imm(IntCC::NotEqual, en_bit, 0);
-    let inb = b.ins().icmp_imm(IntCC::UnsignedLessThan, a, depth as i64);
-    let do_write = b.ins().band(en_b, inb);
-    let pd = promote(b, d, data.ty.width, dw);
-    let md = mask_to(b, pd, dw);
-    let newv = b.ins().select(do_write, md, current);
-    b.ins().store(MemFlags::trusted(), newv, ptr, 0);
-    Ok(())
-}
-
 /// Emit a combinational settle with activity skipping: async-reset stores
 /// (always run), then guarded comb cones. `snap` is advanced over the comb
 /// cones' snapshot slots; the caller resets it to `lay.snap_start` before the
@@ -1679,12 +1642,14 @@ fn emit_settle(
 fn emit_activity_tick(
     b: &mut FunctionBuilder,
     state_ptr: Value,
-    source: &PackedProgram,
+    machine: &PackedMachineProgram,
+    is_reg: &[bool],
     widths: &[u32],
     mem: &MemLayout,
     lay: &ActivityLayout,
     counters: bool,
 ) -> Result<(), ErrorReport> {
+    let source = &machine.source;
     // First-ever tick forces every cone to evaluate (snapshots/state are zero).
     let seen = b.ins().load(I64, MemFlags::trusted(), state_ptr, lay.seen_off);
     let force = b.ins().icmp_imm(IntCC::Equal, seen, 0);
@@ -1736,18 +1701,11 @@ fn emit_activity_tick(
         }
     }
 
-    // --- memory writes (always run) ---
-    for packet in &source.streams.tick_commit {
-        for op in &packet.ops {
-            match op {
-                PackedOp::MemoryWrite { memory, enable, addr, data } => {
-                    emit_mem_write(b, state_ptr, *memory, enable, addr, data, mem, widths)?;
-                }
-                PackedOp::Assign { dst, expr } => emit_assign_store(b, state_ptr, *dst, expr, widths, mem)?,
-                PackedOp::CaptureReg { .. } => return Err(jit_err("capture in tick_commit")),
-            }
-        }
-    }
+    // The machine packet computes all enables, addresses and data from
+    // the old memory contents before committing writes in source order.
+    emit_memwrites(
+        b, state_ptr, state_ptr, is_reg, &machine.streams.tick_commit, widths, mem, None,
+    )?;
 
     // --- commit register next-states ---
     for (dst, v) in caps {
@@ -1887,8 +1845,17 @@ impl SimdJitSimulator {
         for m in &source.memories {
             maxw = maxw.max(m.data_layout.width).max(m.addr_width);
         }
+        // A wide comparison or a slice of a wider sum can require more bits
+        // than any of the stored signals. Do not truncate at vector lane width.
+        for block in [&machine.streams.comb, &machine.streams.tick_next, &machine.streams.tick_commit] {
+            for packet in &block.packets {
+                for instr in &packet.instrs {
+                    maxw = maxw.max(instr.ty.width);
+                }
+            }
+        }
         let cfg = VecCfg::for_max_width(maxw).ok_or_else(|| {
-            jit_err(format!("SIMD JIT supports signals/memory ≤ 32 bits; design max is {maxw} bits"))
+            jit_err(format!("SIMD JIT supports values up to 32 bits, found {maxw} bits"))
         })?;
         if source.streams.async_reset_comb.iter().any(|p| !p.ops.is_empty()) {
             return Err(jit_err("SIMD JIT does not support asynchronous resets yet"));
@@ -1908,7 +1875,6 @@ impl SimdJitSimulator {
             total_mem += m.depth;
         }
         let slots_per_group = num_signals + total_mem;
-        let state_len = slots_per_group * groups;
 
         let mut flag_builder = settings::builder();
         flag_builder.set("opt_level", "speed").map_err(|e| jit_err(e.to_string()))?;
@@ -1919,17 +1885,16 @@ impl SimdJitSimulator {
         let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         let mut module = JITModule::new(builder);
 
-        // tick(state, n_groups, n_cycles): outer cycle loop, inner group loop.
-        // `n_groups` is a runtime arg so a worker thread can process a sub-range
-        // of the (group-major) state; each group runs the 4-lane kernel rooted at
-        // its own base pointer (stride = slots_per_group * 16 bytes).
+        // A group starts with a combinational settle, including at power-on
+        // (zero cycles). The post-commit settle prepares the next capture.
         let stride = (slots_per_group * 16) as i64;
         let tick_id = define_fn(&mut module, "tick_simd", 3, |b, p| {
             let (state_ptr, n_groups, n_cycles) = (p[0], p[1], p[2]);
-            emit_loop(b, n_cycles, |b, _c| {
-                emit_loop(b, n_groups, |b, g| {
-                    let goff = b.ins().imul_imm(g, stride);
-                    let base = b.ins().iadd(state_ptr, goff);
+            emit_loop(b, n_groups, |b, g| {
+                let goff = b.ins().imul_imm(g, stride);
+                let base = b.ins().iadd(state_ptr, goff);
+                emit_vec_settle(b, base, source, &widths, &mem, cfg)?;
+                emit_loop(b, n_cycles, |b, _c| {
                     emit_vec_tick(b, base, source, &widths, &mem, cfg)
                 })
             })?;
@@ -1941,10 +1906,25 @@ impl SimdJitSimulator {
         let tick_fn: extern "C" fn(*mut u8, i64, i64) =
             unsafe { mem::transmute(module.get_finalized_function(tick_id)) };
 
+        let mut initial = vec![VSlot([0; 16]); slots_per_group];
+        let mut broadcast = |slot: usize, bits: u128| {
+            let bytes = cfg.elem_bytes();
+            for element in initial[slot].0.chunks_exact_mut(bytes) {
+                element.copy_from_slice(&bits.to_le_bytes()[..bytes]);
+            }
+        };
+        for &(index, value) in &source.initial.registers {
+            broadcast(index, value);
+        }
+        for (memory, addr, value) in source.initial.memory_values() {
+            broadcast(mem.base[memory] + addr, value);
+        }
+        tick_fn(initial.as_mut_ptr().cast(), 1, 0);
+        let state = initial.repeat(groups);
         Ok(Self {
             _module: module,
             tick_fn,
-            state: vec![VSlot([0; 16]); state_len],
+            state,
             widths,
             num_signals,
             cfg,
@@ -1993,6 +1973,9 @@ impl SimdJitSimulator {
     }
 
     fn run(&mut self, cycles: usize) {
+        if cycles == 0 || self.slots_per_group == 0 {
+            return;
+        }
         let f = self.tick_fn;
         let spg = self.slots_per_group;
         let cy = cycles as i64;
@@ -2256,7 +2239,7 @@ fn vsign_extend(b: &mut FunctionBuilder, cfg: VecCfg, v: Value, width: u32) -> V
     b.ins().sshr_imm(up, shift)
 }
 
-/// Emit one 4-lane cycle: settle comb, capture, write memories, commit, settle.
+/// Capture a settled vector group, write memories, commit and settle.
 fn emit_vec_tick(
     b: &mut FunctionBuilder,
     state_ptr: Value,
@@ -2265,8 +2248,6 @@ fn emit_vec_tick(
     mem: &VecMemLayout,
     cfg: VecCfg,
 ) -> Result<(), ErrorReport> {
-    emit_vec_settle(b, state_ptr, source, widths, mem, cfg)?;
-
     let mut caps: Vec<(usize, Value)> = Vec::new();
     for packet in &source.streams.tick_next {
         for op in &packet.ops {
@@ -2293,8 +2274,10 @@ fn emit_vec_tick(
         }
     }
 
-    // tick_commit: comb feeding the writes, then the per-lane scatter writes.
+    // Evaluate the entire write packet against the pre-edge state. Only
+    // then scatter in source order so the last enabled write wins a collision.
     for packet in &source.streams.tick_commit {
+        let mut writes = Vec::new();
         for op in &packet.ops {
             match op {
                 PackedOp::Assign { dst, expr } => {
@@ -2302,10 +2285,16 @@ fn emit_vec_tick(
                     b.ins().store(MemFlags::trusted(), m, state_ptr, (*dst * 16) as i32);
                 }
                 PackedOp::MemoryWrite { memory, enable, addr, data } => {
-                    emit_vec_mem_write(b, state_ptr, *memory, enable, addr, data, widths, mem, cfg)?;
+                    let (en, _) = emit_vec_expr(b, state_ptr, enable, widths, mem, cfg)?;
+                    let address = vstrict(b, state_ptr, addr, widths, mem, cfg)?;
+                    let (value, _) = emit_vec_expr(b, state_ptr, data, widths, mem, cfg)?;
+                    writes.push((*memory, en, address, value));
                 }
                 PackedOp::CaptureReg { .. } => return Err(jit_err("capture in tick_commit")),
             }
+        }
+        for (memory, en, address, value) in writes {
+            emit_vec_mem_write(b, state_ptr, memory, en, address, value, mem, cfg);
         }
     }
 
@@ -2349,20 +2338,16 @@ fn emit_vec_mem_write(
     b: &mut FunctionBuilder,
     state_ptr: Value,
     memory: usize,
-    enable: &PackedExpr,
-    addr: &PackedExpr,
-    data: &PackedExpr,
-    widths: &[u32],
+    env: Value,
+    av: Value,
+    dv: Value,
     mem: &VecMemLayout,
     cfg: VecCfg,
-) -> Result<(), ErrorReport> {
+) {
     let depth = mem.depth[memory];
     if depth == 0 {
-        return Ok(());
+        return;
     }
-    let (env, _) = emit_vec_expr(b, state_ptr, enable, widths, mem, cfg)?; // only bit 0 per lane
-    let av = vstrict(b, state_ptr, addr, widths, mem, cfg)?; // address must be clean
-    let (dv, _) = emit_vec_expr(b, state_ptr, data, widths, mem, cfg)?; // masked per-lane below
     let dw = mem.data_width[memory];
     let base = mem.base[memory];
     for lane in 0..cfg.lanes {
@@ -2382,7 +2367,6 @@ fn emit_vec_mem_write(
         let newv = b.ins().select(do_write, dl, current);
         b.ins().store(MemFlags::trusted(), newv, ptr, 0);
     }
-    Ok(())
 }
 
 /// Bit-parallel gate-level JIT: compiles an all-1-bit / all-bitwise design to a
@@ -2409,7 +2393,7 @@ impl BitParallelJitSimulator {
         Self::compile_lanes(machine, 64)
     }
 
-    /// Compile a `lanes`-lane bit-parallel batch tick (`ceil(lanes/64)` groups).
+    /// Compile a `lanes`-lane bit-parallel batch tick (`ceil(lanes/128)` groups).
     pub fn compile_lanes(machine: &PackedMachineProgram, lanes: usize) -> Result<Self, ErrorReport> {
         let source = &machine.source;
         for s in &source.signals {
@@ -2452,14 +2436,14 @@ impl BitParallelJitSimulator {
         let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         let mut module = JITModule::new(builder);
 
-        // tick(state, n_groups, n_cycles): outer cycle, inner group; each group is
-        // one I64X2 (128 lanes) rooted at base = state + g*stride.
+        // Each independent group starts settled, even before its first edge.
         let tick_id = define_fn(&mut module, "tick_bp", 3, |b, p| {
             let (state_ptr, n_groups, n_cycles) = (p[0], p[1], p[2]);
-            emit_loop(b, n_cycles, |b, _c| {
-                emit_loop(b, n_groups, |b, g| {
-                    let goff = b.ins().imul_imm(g, stride);
-                    let base = b.ins().iadd(state_ptr, goff);
+            emit_loop(b, n_groups, |b, g| {
+                let goff = b.ins().imul_imm(g, stride);
+                let base = b.ins().iadd(state_ptr, goff);
+                emit_bp_comb(b, base, &machine.streams.comb)?;
+                emit_loop(b, n_cycles, |b, _c| {
                     emit_bp_tick(b, base, machine)
                 })
             })?;
@@ -2470,10 +2454,16 @@ impl BitParallelJitSimulator {
         let tick_fn: extern "C" fn(*mut u8, i64, i64) =
             unsafe { mem::transmute(module.get_finalized_function(tick_id)) };
 
+        let mut initial = vec![VSlot([0; 16]); num_signals];
+        for &(index, value) in &source.initial.registers {
+            initial[index].0.fill(if value == 0 { 0 } else { u8::MAX });
+        }
+        tick_fn(initial.as_mut_ptr().cast(), 1, 0);
+        let state = initial.repeat(groups);
         Ok(Self {
             _module: module,
             tick_fn,
-            state: vec![VSlot([0; 16]); num_signals * groups],
+            state,
             num_signals,
             groups,
             lanes: groups * 128,
@@ -2512,6 +2502,9 @@ impl BitParallelJitSimulator {
         self.tick_many(1);
     }
     pub fn tick_many(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
         (self.tick_fn)(self.state.as_mut_ptr() as *mut u8, self.groups as i64, n as i64);
     }
 }
@@ -2522,10 +2515,8 @@ fn bp_vconst(b: &mut FunctionBuilder, all_ones: bool) -> Value {
     b.ins().splat(I64X2, s)
 }
 
-/// One bit-parallel cycle: comb settle, capture register next-states, commit,
-/// settle again (so observed comb outputs reflect the committed registers).
+/// Capture a settled bit-parallel group, commit and settle again.
 fn emit_bp_tick(b: &mut FunctionBuilder, base: Value, machine: &PackedMachineProgram) -> Result<(), ErrorReport> {
-    emit_bp_comb(b, base, &machine.streams.comb)?;
     let caps = emit_bp_capture(b, base, &machine.streams.tick_next)?;
     for (dst, v) in caps {
         b.ins().store(MemFlags::trusted(), v, base, (dst * 16) as i32);
@@ -2838,7 +2829,7 @@ mod tests {
                 cpu.set_signal(handle(n), &[v as u128]).unwrap();
             }
             jit.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             assert_eq!(
                 jit.get_signal(idx("rdata")),
                 cpu.get_signal(handle("rdata")).unwrap()[0] as u64,
@@ -2890,7 +2881,7 @@ mod tests {
                 cpu.set_signal(handle(n), &[v]).unwrap();
             }
             jit.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             assert_eq!(
                 jit.get_signal_u128(idx("rdata")),
                 cpu.get_signal(handle("rdata")).unwrap()[0],
@@ -2935,7 +2926,7 @@ mod tests {
                 cpu.set_signal(handle(n), &[v as u128]).unwrap();
             }
             jit.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             assert_eq!(
                 jit.get_signal(idx("out")),
                 cpu.get_signal(handle("out")).unwrap()[0] as u64,
@@ -3024,7 +3015,7 @@ mod tests {
                 cpu.set_signal(handle(n), &[v as u128]).unwrap();
             }
             jit.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             for o in ["lt", "mx", "packed", "oacc"] {
                 let j = jit.get_signal(idx(o));
                 let c = cpu.get_signal(handle(o)).unwrap()[0] as u64;
@@ -3087,7 +3078,7 @@ mod tests {
                 cpu.set_signal(handle(n), &[v as u128]).unwrap();
             }
             jit.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             for o in ["lt", "mx", "packed", "oacc"] {
                 assert_eq!(
                     jit.get_signal(idx(o)),
@@ -3127,7 +3118,7 @@ mod tests {
                 cpu.set_signal(handle(n), &[v as u128]).unwrap();
             }
             jit.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             for i in 0..8 {
                 let o = format!("o{i}");
                 assert_eq!(
@@ -3176,7 +3167,7 @@ mod tests {
                 cpu.set_signal(handle(n), &[v as u128]).unwrap();
             }
             jit.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             assert_eq!(
                 jit.get_signal(idx("out")),
                 cpu.get_signal(handle("out")).unwrap()[0] as u64,
@@ -3403,7 +3394,7 @@ mod tests {
                 cpu.set_signal(handle(n), &[v]).unwrap();
             }
             jit.tick();
-            cpu.tick();
+            cpu.tick().unwrap();
             for o in ["oacc", "lo", "ltw", "packed"] {
                 let j = jit.get_signal_u128(idx(o));
                 let c = cpu.get_signal(handle(o)).unwrap()[0];

@@ -584,60 +584,6 @@ fn bench_backends_trace_reports_selected_backend_samples() {
 }
 
 #[test]
-fn bench_backends_trace_reports_unavailable_jit_backend() {
-    let export = load_export(
-        r#"
-        {
-          "schema": "rrtl-pyrtl-block-v1",
-          "top_name": "Top",
-          "clock_name": "clk",
-          "wires": [
-            {"name": "a", "kind": "input", "bitwidth": 4},
-            {"name": "out", "kind": "output", "bitwidth": 4}
-          ],
-          "memories": [],
-          "nets": [
-            {"index": 0, "op": "w", "op_param": null, "args": ["a"], "dests": ["out"]}
-          ]
-        }
-        "#,
-    );
-    let trace: PyrtlTrace = serde_json::from_str(
-        r#"
-        {
-          "schema": "rrtl-pyrtl-trace-v1",
-          "steps": [
-            {"inputs": {"a": 5}, "outputs": {"out": 5}}
-          ]
-        }
-        "#,
-    )
-    .unwrap();
-
-    let report = bench_backends_trace(
-        &export,
-        &trace,
-        BenchBackendsTraceOptions {
-            repeat: 1,
-            warmup: 0,
-            lanes: 2,
-            backends: vec![PyrtlBenchBackendKind::JitCpu],
-        },
-    )
-    .unwrap();
-
-    assert_eq!(report.backends.len(), 1);
-    assert_eq!(report.backends[0].backend, "jit-cpu");
-    assert!(!report.backends[0].available);
-    assert!(report.backends[0]
-        .error
-        .as_deref()
-        .unwrap()
-        .contains("JIT CPU backend requires"));
-    assert!(report.backends[0].replay_ns_samples.is_empty());
-}
-
-#[test]
 fn bench_threaded_trace_replays_independent_lanes_with_initial_state() {
     let export = load_export(
         r#"

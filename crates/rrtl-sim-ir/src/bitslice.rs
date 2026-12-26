@@ -75,7 +75,7 @@ impl BitSliceSimulator {
             cur += w as usize;
         }
         let words = lanes.div_ceil(64).max(1);
-        Ok(Self {
+        let mut sim = Self {
             machine: machine.clone(),
             lanes,
             words,
@@ -83,7 +83,15 @@ impl BitSliceSimulator {
             sig_base,
             state: vec![0u64; cur * words],
             num_signals: machine.source.signals.len(),
-        })
+        };
+        for &(idx, value) in &machine.source.initial.registers {
+            for p in 0..sim.widths[idx] as usize {
+                let base = (sim.sig_base[idx] + p) * words;
+                sim.state[base..base + words].fill(if value >> p & 1 == 0 { 0 } else { u64::MAX });
+            }
+        }
+        sim.settle();
+        Ok(sim)
     }
 
     pub fn lanes(&self) -> usize {
@@ -103,6 +111,9 @@ impl BitSliceSimulator {
                 self.state[slot] &= !(1u64 << b);
             }
         }
+        if !self.machine.streams.async_reset_comb.packets.is_empty() {
+            self.settle();
+        }
     }
     pub fn get_signal(&self, idx: usize, lane: usize) -> u128 {
         let (w, b) = (lane / 64, lane % 64);
@@ -118,7 +129,7 @@ impl BitSliceSimulator {
 
     /// Evaluate a block into a fresh plane workspace; returns (workspace,
     /// per-value plane base, per-value width) so effects can read the results.
-    fn eval(&self, block: &PackedBlock) -> (Vec<u64>, HashMap<PackedValueId, (usize, u32)>) {
+    fn eval(&mut self, block: &PackedBlock, combinational: bool) -> (Vec<u64>, HashMap<PackedValueId, (usize, u32)>) {
         // Value plane layout.
         let mut layout: HashMap<PackedValueId, (usize, u32)> = HashMap::new();
         let mut total = 0usize;
@@ -254,6 +265,17 @@ impl BitSliceSimulator {
                     _ => unreachable!("validated in new()"),
                 }
             }
+            // A later packet may consume a wire written by this one. Only
+            // clocked register captures are deferred to the end of the block.
+            for effect in &pkt.effects {
+                match effect {
+                    PackedEffect::StoreSignal { dst, value } => self.store(*dst, *value, &ws, &layout),
+                    PackedEffect::CaptureReg { dst, reset: Some(r), .. } if combinational => {
+                        self.store_reset(*dst, r);
+                    }
+                    _ => {}
+                }
+            }
         }
         (ws, layout)
     }
@@ -298,21 +320,7 @@ impl BitSliceSimulator {
             self.machine.streams.comb.clone(),
         ];
         for block in &blocks {
-            let (ws, layout) = self.eval(block);
-            for pkt in &block.packets {
-                for eff in &pkt.effects {
-                    match eff {
-                        PackedEffect::StoreSignal { dst, value } => self.store(*dst, *value, &ws, &layout),
-                        PackedEffect::CaptureReg { dst, value, reset } => {
-                            // async-reset-comb: immediate conditional store.
-                            if let Some(r) = reset {
-                                self.store_reset(*dst, *value, r, &ws, &layout);
-                            }
-                        }
-                        PackedEffect::MemoryWrite { .. } => {}
-                    }
-                }
-            }
+            self.eval(block, true);
         }
     }
 
@@ -328,18 +336,15 @@ impl BitSliceSimulator {
         }
     }
 
-    fn store_reset(&mut self, dst: usize, value: PackedValueId, r: &PackedReset, ws: &[u64], layout: &HashMap<PackedValueId, (usize, u32)>) {
+    fn store_reset(&mut self, dst: usize, r: &PackedReset) {
         let mut asserted = vec![0u64; self.words];
         self.reset_asserted(r, &mut asserted);
-        let (vb, vw) = layout[&value];
-        let db = self.sig_base[dst];
-        let dw = self.widths[dst] as usize;
-        for p in 0..dw {
+        for p in 0..self.widths[dst] as usize {
             let rbit = (r.value.get(p / 32).copied().unwrap_or(0) >> (p % 32)) & 1;
             let rfill = if rbit == 1 { u64::MAX } else { 0 };
-            for k in 0..self.words {
-                let nv = if p < vw as usize { ws[(vb + p) * self.words + k] } else { 0 };
-                self.state[(db + p) * self.words + k] = (asserted[k] & rfill) | (!asserted[k] & nv);
+            for (k, &active) in asserted.iter().enumerate() {
+                let slot = (self.sig_base[dst] + p) * self.words + k;
+                self.state[slot] = (active & rfill) | (!active & self.state[slot]);
             }
         }
     }
@@ -348,7 +353,7 @@ impl BitSliceSimulator {
         self.settle();
         // capture tick_next next-states into a buffer, then commit.
         let block = self.machine.streams.tick_next.clone();
-        let (ws, layout) = self.eval(&block);
+        let (ws, layout) = self.eval(&block, false);
         let mut next: Vec<(usize, Vec<u64>)> = Vec::new();
         for pkt in &block.packets {
             for eff in &pkt.effects {
@@ -433,13 +438,11 @@ mod aot {
     /// effects. Rejects async-reset captures (caller falls back to the interp).
     fn emit_comb(code: &mut String, block: &PackedBlock, prefix: &str, sig_base: &[usize]) -> Result<(), ErrorReport> {
         let w = block_widths(block);
-        // All instrs first (Signal leaves read pre-store state — matches the interp).
+        // Apply each packet's stores before reading dependent wires.
         for pkt in &block.packets {
             for instr in &pkt.instrs {
                 emit_instr(code, instr, prefix, &w, sig_base);
             }
-        }
-        for pkt in &block.packets {
             for eff in &pkt.effects {
                 match eff {
                     PackedEffect::StoreSignal { dst, value } => {
@@ -628,29 +631,7 @@ impl BitSliceAot {
         let words = lanes.max(1).div_ceil(64);
         let c = aot::generate_c(machine, &sig_base, &widths, total_planes)?;
 
-        let stamp = {
-            let mut h = 0xcbf29ce484222325u64;
-            for byte in c.as_bytes() {
-                h = (h ^ *byte as u64).wrapping_mul(0x100000001b3);
-            }
-            format!("{h:x}")
-        };
-        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
-        let dir = std::env::temp_dir();
-        let cpath = dir.join(format!("rrtl_bs_{stamp}.c"));
-        let libpath = dir.join(format!("librrtl_bs_{stamp}.{ext}"));
-        std::fs::write(&cpath, &c).map_err(|e| bs_err(format!("write C: {e}")))?;
-        let cc = std::env::var("CC").unwrap_or_else(|_| "clang".into());
-        let out = std::process::Command::new(&cc)
-            .args(["-O3", "-shared", "-fPIC", "-o"])
-            .arg(&libpath)
-            .arg(&cpath)
-            .output()
-            .map_err(|e| bs_err(format!("spawn {cc}: {e}")))?;
-        if !out.status.success() {
-            return Err(bs_err(format!("{cc} -O3 failed: {}", String::from_utf8_lossy(&out.stderr))));
-        }
-        let lib = unsafe { libloading::Library::new(&libpath) }.map_err(|e| bs_err(format!("dlopen: {e}")))?;
+        let lib = crate::native::compile_c(&c, &[])?;
         let tick_fn = unsafe {
             let sym: libloading::Symbol<extern "C" fn(*mut u64, i64, i64)> =
                 lib.get(b"tick_bs").map_err(|e| bs_err(format!("sym tick_bs: {e}")))?;
@@ -659,7 +640,7 @@ impl BitSliceAot {
         Ok(Self {
             _lib: lib,
             tick_fn,
-            state: vec![0u64; total_planes * words],
+            state: interp.state.repeat(words),
             sig_base,
             widths,
             total_planes,

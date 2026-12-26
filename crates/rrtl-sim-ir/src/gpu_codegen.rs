@@ -6,7 +6,7 @@
 //!
 //! State is lane-major (`st[slot*n_lanes + lane]`) so consecutive threads touch
 //! consecutive addresses (coalesced). Eager tick (settle→capture→commit→settle).
-//! v1 targets ≤64-bit signals and memory-free designs (OpenCL C lacks __int128).
+//! Signals and memory words are limited to 64 bits (OpenCL C lacks __int128).
 
 use crate::{PackedBlock, PackedEffect, PackedInstr, PackedInstrKind, PackedMachineProgram, PackedReset};
 use rrtl_ir::{ErrorReport, ResetPolarity};
@@ -71,6 +71,8 @@ impl Gen {
     }
 
     fn emit_block(&self, code: &mut String, block: &PackedBlock, prefix: &str, capture_to_temp: bool) -> Result<(), ErrorReport> {
+        let unique = block.ssa_form();
+        let block = unique.as_ref();
         let mut vw: HashMap<usize, u32> = HashMap::new();
         for packet in &block.packets {
             for instr in &packet.instrs {
@@ -425,7 +427,7 @@ pub fn emit_kernel_hybrid(
 
     // --- liveness over tick_next: a value-id is LIVE if any non-linear capture,
     //     store, or memory-write needs it. Instrs feeding only linear caps die. ---
-    let tn = &machine.streams.tick_next;
+    let tn = machine.streams.tick_next.ssa_form();
     let mut live: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for packet in &tn.packets {
         for eff in &packet.effects {

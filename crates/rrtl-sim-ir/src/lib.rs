@@ -30,8 +30,8 @@ pub use policy::{
 };
 pub use specialize::{
     freeze_signals_program, rebalance_mux_chains_program, slot_allocate_program,
-    specialize_program, strength_reduce_program, FreezeStats, RebalanceStats, SlotStats,
-    SpecializeStats, StrengthStats,
+    specialize_program, FreezeStats, RebalanceStats, SlotStats,
+    SpecializeStats,
 };
 
 pub mod instance_fold;
@@ -45,6 +45,9 @@ pub mod linearize;
 pub mod leap;
 pub mod gpu_codegen;
 pub use activity::{register_support, RegisterSupport};
+
+#[cfg(any(feature = "jit", feature = "aot"))]
+mod native;
 
 #[cfg(feature = "jit")]
 pub mod jit;
@@ -68,6 +71,8 @@ pub struct PackedProgram {
     pub top: String,
     pub signals: Vec<PackedSignal>,
     pub memories: Vec<PackedMemory>,
+    /// Power-on contents, keyed by flat indices (including child instances).
+    pub initial: PackedInitialState,
     pub streams: PackedStreams,
     pub top_signal_indices: HashMap<Signal, usize>,
     pub total_signal_words: usize,
@@ -82,9 +87,69 @@ pub struct PackedProgram {
     pub mem_clocks: HashMap<usize, usize>,
 }
 
+/// Sparse power-on state. Reset values only apply when reset is asserted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackedInitialState {
+    /// (signal index, value)
+    pub registers: Vec<(usize, u128)>,
+    /// (memory index, address, value)
+    pub memories: Vec<(usize, usize, u128)>,
+    /// Dense generated ROMs share their backing storage across program clones.
+    pub memory_images: Vec<MemoryInitializer>,
+}
+
+impl PackedInitialState {
+    fn memory_values(&self) -> impl Iterator<Item = (usize, usize, u128)> + '_ {
+        let images = self.memory_images.iter().flat_map(|image| {
+            image.values.iter().copied().enumerate()
+                .map(move |(addr, value)| (image.memory, addr, value))
+        });
+        images.chain(self.memories.iter().copied())
+    }
+}
+
 impl PackedProgram {
     pub fn signal_index(&self, signal: Signal) -> Option<usize> {
         self.top_signal_indices.get(&signal).copied()
+    }
+
+    /// Sparse (offset, word) pairs in the signal layout of one lane.
+    pub fn initial_signal_words(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.initial.registers.iter().flat_map(|&(index, value)| {
+            let layout = self.signals[index].layout;
+            encode_u128_limbs(value, layout.ty).into_iter().enumerate()
+                .map(move |(limb, word)| (layout.offset + limb, word))
+        })
+    }
+
+    /// Sparse (offset, word) pairs in the memory layout of one lane.
+    pub fn initial_memory_words(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.initial.memory_values().flat_map(|(index, addr, value)| {
+            let mem = &self.memories[index];
+            let base = mem.offset + addr * mem.data_layout.limbs;
+            let mut bits = fit_u128(value, mem.data_layout.ty);
+            (0..mem.data_layout.limbs).map(move |limb| {
+                let word = bits as u32;
+                bits >>= 32;
+                (base + limb, word)
+            })
+        })
+    }
+
+    /// Initialize the standard word-major signals and lane-major memories.
+    /// Callers evaluate the combinational streams after installing this state.
+    pub fn initial_storage(&self, lanes: usize) -> PackedSimulatorStorage {
+        let mut values = vec![0; self.total_signal_words * lanes];
+        let mut memories = vec![0; self.total_memory_words_per_lane * lanes];
+        for (offset, word) in self.initial_signal_words() {
+            values[offset * lanes..(offset + 1) * lanes].fill(word);
+        }
+        for (offset, word) in self.initial_memory_words() {
+            for lane in 0..lanes {
+                memories[lane * self.total_memory_words_per_lane + offset] = word;
+            }
+        }
+        PackedSimulatorStorage { values, memories }
     }
 }
 
@@ -619,6 +684,7 @@ pub fn lower_to_packed_program(
         assignments: Vec::new(),
         registers: Vec::new(),
         memory_writes: Vec::new(),
+        initial: PackedInitialState::default(),
         mem_clocks: HashMap::new(),
         next_signal_offset: 0,
         next_memory_offset: 0,
@@ -632,7 +698,7 @@ pub fn lower_to_packed_program(
     }
 
     let comb = schedule_assignments(&lower.assignments);
-    let async_reset_comb = schedule_async_resets(&lower.registers);
+    let async_reset_comb = schedule_async_resets(&lower.registers, &comb);
     let tick_next = schedule_tick_next(&lower.registers);
     let tick_commit = schedule_memory_writes(&lower.memory_writes);
 
@@ -640,6 +706,7 @@ pub fn lower_to_packed_program(
         top: top.to_string(),
         signals: lower.signals,
         memories: lower.memories,
+        initial: lower.initial,
         streams: PackedStreams {
             async_reset_comb,
             comb,
@@ -1186,6 +1253,19 @@ pub fn slice_present(
         }
     }
 
+    // Clock dependencies live outside the data operations. A clock owned
+    // by another partition must survive here as a boundary input.
+    for (&reg, &clock) in &program.reg_clocks {
+        if present_signals[reg] {
+            read_signals[clock] = true;
+        }
+    }
+    for (&mem, &clock) in &program.mem_clocks {
+        if present_memories[mem] {
+            read_signals[clock] = true;
+        }
+    }
+
     // Pass 2: build the compact signal space (present signals keep their kind;
     // read-but-absent signals become boundary `Input`s) with fresh offsets.
     let mut signal_map = vec![None; program.signals.len()];
@@ -1267,18 +1347,44 @@ pub fn slice_present(
         .filter_map(|(new, signal)| signal.source.map(|handle| (handle, new)))
         .collect();
 
+    // Boundary inputs are driven by their owner and have no local initializer.
+    let initial = PackedInitialState {
+        memory_images: program.initial.memory_images.iter().filter_map(|image| {
+            Some(MemoryInitializer {
+                memory: memory_map[image.memory]?,
+                values: image.values.clone(),
+            })
+        }).collect(),
+        registers: program
+            .initial
+            .registers
+            .iter()
+            .filter(|&&(index, _)| present_signals[index])
+            .map(|&(index, value)| (signal_map[index].unwrap(), value))
+            .collect(),
+        memories: program
+            .initial
+            .memories
+            .iter()
+            .filter_map(|&(index, addr, value)| Some((memory_map[index]?, addr, value)))
+            .collect(),
+    };
     let sliced_program = PackedProgram {
         top: program.top.clone(),
+        initial,
         signals,
         memories,
         streams,
         top_signal_indices,
         total_signal_words: signal_offset,
         total_memory_words_per_lane: memory_offset,
-        // Slicing (partitioned JIT) is single-clock-oriented; clock gating in a
-        // slice would need index remapping, omitted until the two are combined.
-        reg_clocks: HashMap::new(),
-        mem_clocks: HashMap::new(),
+        reg_clocks: program.reg_clocks.iter()
+            .filter(|&(&reg, _)| present_signals[reg])
+            .map(|(&reg, &clock)| (signal_map[reg].unwrap(), signal_map[clock].unwrap()))
+            .collect(),
+        mem_clocks: program.mem_clocks.iter()
+            .filter_map(|(&mem, &clock)| Some((memory_map[mem]?, signal_map[clock]?)))
+            .collect(),
     };
 
     Ok(PackedSlice {
@@ -3408,7 +3514,6 @@ pub enum SimBackendKind {
     Scalar,
     PackedCpu,
     SimdCpu,
-    JitCpu,
 }
 
 impl SimBackendKind {
@@ -3417,7 +3522,6 @@ impl SimBackendKind {
             Self::Scalar => "scalar",
             Self::PackedCpu => "packed-cpu",
             Self::SimdCpu => "simd-cpu",
-            Self::JitCpu => "jit-cpu",
         }
     }
 }
@@ -3446,13 +3550,6 @@ impl SimBackendOptions {
     pub fn simd_cpu(lanes: usize) -> Self {
         Self {
             kind: SimBackendKind::SimdCpu,
-            lanes,
-        }
-    }
-
-    pub fn jit_cpu(lanes: usize) -> Self {
-        Self {
-            kind: SimBackendKind::JitCpu,
             lanes,
         }
     }
@@ -5733,8 +5830,8 @@ impl SimdCpuSimulator {
     }
 
     pub fn eval_combinational(&mut self) -> Result<(), ErrorReport> {
-        self.execute_stream(PackedStreamKind::Comb);
         self.execute_stream(PackedStreamKind::AsyncResetComb);
+        self.execute_stream(PackedStreamKind::Comb);
         Ok(())
     }
 
@@ -5755,8 +5852,7 @@ impl SimdCpuSimulator {
     /// Advance one step under an explicit set of clocks with a rising edge this
     /// step (the multi-clock primitive; mirrors `rrtl_core::Simulator::tick_clocked`).
     /// Registers whose clock is not in `active_clocks` hold. With every clock
-    /// listed this is identical to [`Self::tick`]. (Memory writes are not yet
-    /// clock-gated — register domains only.)
+    /// listed this is identical to [`Self::tick`]. Memory writes use their write clock.
     pub fn tick_clocked(&mut self, active_clocks: &[Signal]) -> Result<(), ErrorReport> {
         let active: std::collections::HashSet<usize> = active_clocks
             .iter()
@@ -8842,83 +8938,10 @@ mod simd_words {
 }
 
 #[derive(Clone, Debug)]
-pub struct JitCpuSimulator {
-    inner: SimdCpuSimulator,
-}
-
-impl JitCpuSimulator {
-    pub fn new(_program: PackedProgram, _lanes: usize) -> Result<Self, ErrorReport> {
-        if !cfg!(feature = "jit") {
-            return Err(ErrorReport::new(vec![Diagnostic::new(
-                "E_SIM_IR_JIT_UNAVAILABLE",
-                "JIT CPU backend requires building rrtl-sim-ir with the `jit` feature",
-            )]));
-        }
-        Err(ErrorReport::new(vec![Diagnostic::new(
-            "E_SIM_IR_JIT_UNIMPLEMENTED",
-            "JIT CPU backend feature is enabled, but Cranelift codegen is not implemented yet",
-        )]))
-    }
-
-    pub fn snapshot_storage(&self) -> PackedSimulatorStorage {
-        self.inner.snapshot_storage()
-    }
-
-    pub fn restore_storage(&mut self, storage: &PackedSimulatorStorage) -> Result<(), ErrorReport> {
-        self.inner.restore_storage(storage)
-    }
-
-    pub fn set_signal(&mut self, signal: Signal, lane_values: &[u128]) -> Result<(), ErrorReport> {
-        self.inner.set_signal(signal, lane_values)
-    }
-
-    pub fn set_signal_limbs(
-        &mut self,
-        signal: Signal,
-        lane_values: &[Vec<u32>],
-    ) -> Result<(), ErrorReport> {
-        self.inner.set_signal_limbs(signal, lane_values)
-    }
-
-    pub fn get_signal(&self, signal: Signal) -> Result<Vec<u128>, ErrorReport> {
-        self.inner.get_signal(signal)
-    }
-
-    pub fn get_signal_limbs(&self, signal: Signal) -> Result<Vec<Vec<u32>>, ErrorReport> {
-        self.inner.get_signal_limbs(signal)
-    }
-
-    pub fn set_memory_limbs(
-        &mut self,
-        memory: Signal,
-        lane_words: &[Vec<Vec<u32>>],
-    ) -> Result<(), ErrorReport> {
-        self.inner.set_memory_limbs(memory, lane_words)
-    }
-
-    pub fn get_memory_limbs(&self, memory: Signal) -> Result<Vec<Vec<Vec<u32>>>, ErrorReport> {
-        self.inner.get_memory_limbs(memory)
-    }
-
-    pub fn eval_combinational(&mut self) -> Result<(), ErrorReport> {
-        self.inner.eval_combinational()
-    }
-
-    pub fn tick(&mut self) -> Result<(), ErrorReport> {
-        self.inner.tick()
-    }
-
-    pub fn tick_many(&mut self, steps: usize) -> Result<(), ErrorReport> {
-        self.inner.tick_many(steps)
-    }
-}
-
-#[derive(Clone, Debug)]
 pub enum SimBackendInstance {
     Scalar(SingleLaneMachineSimulator),
     PackedCpu(PackedSimulator),
     SimdCpu(SimdCpuSimulator),
-    JitCpu(JitCpuSimulator),
 }
 
 impl SimBackendInstance {
@@ -8941,9 +8964,6 @@ impl SimBackendInstance {
                 program,
                 options.lanes,
             )?)),
-            SimBackendKind::JitCpu => {
-                Ok(Self::JitCpu(JitCpuSimulator::new(program, options.lanes)?))
-            }
         }
     }
 
@@ -8952,7 +8972,6 @@ impl SimBackendInstance {
             Self::Scalar(sim) => sim.snapshot_storage(),
             Self::PackedCpu(sim) => sim.snapshot_storage(),
             Self::SimdCpu(sim) => sim.snapshot_storage(),
-            Self::JitCpu(sim) => sim.snapshot_storage(),
         }
     }
 
@@ -8961,7 +8980,6 @@ impl SimBackendInstance {
             Self::Scalar(sim) => sim.restore_storage(storage),
             Self::PackedCpu(sim) => sim.restore_storage(storage),
             Self::SimdCpu(sim) => sim.restore_storage(storage),
-            Self::JitCpu(sim) => sim.restore_storage(storage),
         }
     }
 }
@@ -9042,8 +9060,7 @@ impl PackedSimulator {
         analyze_machine_program(&machine)?;
         let execution = PackedExecutionCache::new(&machine);
         let workspaces = PackedExecutionWorkspaces::new(&execution, lanes);
-        let values = vec![0; program.total_signal_words * lanes];
-        let memories = vec![0; program.total_memory_words_per_lane * lanes];
+        let PackedSimulatorStorage { values, memories } = program.initial_storage(lanes);
         let mut sim = Self {
             program,
             machine,
@@ -9276,8 +9293,8 @@ impl PackedSimulator {
     }
 
     pub fn eval_combinational(&mut self) {
-        self.execute_stream(PackedStreamKind::Comb);
         self.execute_stream(PackedStreamKind::AsyncResetComb);
+        self.execute_stream(PackedStreamKind::Comb);
     }
 
     pub fn tick(&mut self) {
@@ -11111,12 +11128,18 @@ impl SingleLaneMachineSimulator {
         let execution = PackedExecutionCache::new(&machine);
         let scalar_execution = SingleLaneCompiledExecution::new(&machine, &execution);
         let workspaces = SingleLaneExecutionWorkspaces::new(&execution);
-        let values = vec![0; program.signals.len()];
-        let memories = program
+        let mut values = vec![0; program.signals.len()];
+        let mut memories = program
             .memories
             .iter()
             .map(|memory| vec![0; memory.depth])
             .collect::<Vec<_>>();
+        for &(index, value) in &program.initial.registers {
+            values[index] = value;
+        }
+        for (memory, addr, value) in program.initial.memory_values() {
+            memories[memory][addr] = value;
+        }
         let mut sim = Self {
             program,
             scalar_execution,
@@ -11334,8 +11357,8 @@ impl SingleLaneMachineSimulator {
     }
 
     pub fn eval_combinational(&mut self) {
-        self.execute_stream(SingleLaneStreamKind::Comb);
         self.execute_stream(SingleLaneStreamKind::AsyncResetComb);
+        self.execute_stream(SingleLaneStreamKind::Comb);
     }
 
     pub fn replay_independent_lane_trace(
@@ -11993,63 +12016,12 @@ impl SimBackend for SimdCpuSimulator {
     }
 }
 
-impl SimBackend for JitCpuSimulator {
-    fn kind(&self) -> SimBackendKind {
-        SimBackendKind::JitCpu
-    }
-
-    fn lanes(&self) -> usize {
-        self.inner.lanes()
-    }
-
-    fn set_signals_replicated(&mut self, values: &[(Signal, u128)]) -> Result<(), ErrorReport> {
-        self.inner.set_signals_replicated(values)
-    }
-
-    fn set_signals_replicated_raw(&mut self, values: &[(Signal, u128)]) -> Result<(), ErrorReport> {
-        self.inner.set_signals_replicated_raw(values)
-    }
-
-    fn get_signal_lane(&self, signal: Signal, lane: usize) -> Result<u128, ErrorReport> {
-        self.inner.get_signal_lane(signal, lane)
-    }
-
-    fn set_memory_replicated(&mut self, memory: Signal, words: &[u128]) -> Result<(), ErrorReport> {
-        self.inner.set_memory_replicated(memory, words)
-    }
-
-    fn eval_combinational(&mut self) -> Result<(), ErrorReport> {
-        self.inner.eval_combinational()
-    }
-
-    fn tick(&mut self) -> Result<(), ErrorReport> {
-        self.inner.tick()
-    }
-
-    fn tick_from_evaluated_no_post_eval(&mut self) -> Result<(), ErrorReport> {
-        self.inner.tick_from_evaluated_no_post_eval()
-    }
-
-    fn tick_many(&mut self, steps: usize) -> Result<(), ErrorReport> {
-        self.inner.tick_many(steps)
-    }
-
-    fn replay_trace(
-        &mut self,
-        plan: &EncodedTraceReplayPlan,
-        options: ReplayOptions,
-    ) -> Result<ReplayReport, ErrorReport> {
-        self.inner.replay_trace(plan, options)
-    }
-}
-
 impl SimBackend for SimBackendInstance {
     fn kind(&self) -> SimBackendKind {
         match self {
             Self::Scalar(sim) => sim.kind(),
             Self::PackedCpu(sim) => sim.kind(),
             Self::SimdCpu(sim) => sim.kind(),
-            Self::JitCpu(sim) => sim.kind(),
         }
     }
 
@@ -12058,7 +12030,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => SimBackend::lanes(sim),
             Self::PackedCpu(sim) => SimBackend::lanes(sim),
             Self::SimdCpu(sim) => SimBackend::lanes(sim),
-            Self::JitCpu(sim) => SimBackend::lanes(sim),
         }
     }
 
@@ -12067,7 +12038,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => sim.set_signals_replicated(values),
             Self::PackedCpu(sim) => sim.set_signals_replicated(values),
             Self::SimdCpu(sim) => sim.set_signals_replicated(values),
-            Self::JitCpu(sim) => sim.set_signals_replicated(values),
         }
     }
 
@@ -12076,7 +12046,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => sim.set_signals_replicated_raw(values),
             Self::PackedCpu(sim) => sim.set_signals_replicated_raw(values),
             Self::SimdCpu(sim) => sim.set_signals_replicated_raw(values),
-            Self::JitCpu(sim) => sim.set_signals_replicated_raw(values),
         }
     }
 
@@ -12085,7 +12054,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => sim.get_signal_lane(signal, lane),
             Self::PackedCpu(sim) => sim.get_signal_lane(signal, lane),
             Self::SimdCpu(sim) => sim.get_signal_lane(signal, lane),
-            Self::JitCpu(sim) => sim.get_signal_lane(signal, lane),
         }
     }
 
@@ -12094,7 +12062,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => sim.set_memory_replicated(memory, words),
             Self::PackedCpu(sim) => sim.set_memory_replicated(memory, words),
             Self::SimdCpu(sim) => sim.set_memory_replicated(memory, words),
-            Self::JitCpu(sim) => sim.set_memory_replicated(memory, words),
         }
     }
 
@@ -12103,7 +12070,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => SimBackend::eval_combinational(sim),
             Self::PackedCpu(sim) => SimBackend::eval_combinational(sim),
             Self::SimdCpu(sim) => SimBackend::eval_combinational(sim),
-            Self::JitCpu(sim) => SimBackend::eval_combinational(sim),
         }
     }
 
@@ -12112,7 +12078,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => SimBackend::tick(sim),
             Self::PackedCpu(sim) => SimBackend::tick(sim),
             Self::SimdCpu(sim) => SimBackend::tick(sim),
-            Self::JitCpu(sim) => SimBackend::tick(sim),
         }
     }
 
@@ -12121,7 +12086,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => SimBackend::tick_from_evaluated_no_post_eval(sim),
             Self::PackedCpu(sim) => SimBackend::tick_from_evaluated_no_post_eval(sim),
             Self::SimdCpu(sim) => SimBackend::tick_from_evaluated_no_post_eval(sim),
-            Self::JitCpu(sim) => SimBackend::tick_from_evaluated_no_post_eval(sim),
         }
     }
 
@@ -12130,7 +12094,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => SimBackend::tick_many(sim, steps),
             Self::PackedCpu(sim) => SimBackend::tick_many(sim, steps),
             Self::SimdCpu(sim) => SimBackend::tick_many(sim, steps),
-            Self::JitCpu(sim) => SimBackend::tick_many(sim, steps),
         }
     }
 
@@ -12143,7 +12106,6 @@ impl SimBackend for SimBackendInstance {
             Self::Scalar(sim) => SimBackend::replay_trace(sim, plan, options),
             Self::PackedCpu(sim) => SimBackend::replay_trace(sim, plan, options),
             Self::SimdCpu(sim) => SimBackend::replay_trace(sim, plan, options),
-            Self::JitCpu(sim) => SimBackend::replay_trace(sim, plan, options),
         }
     }
 }
@@ -12288,6 +12250,7 @@ struct Lowering<'a> {
     assignments: Vec<FlatAssignment>,
     registers: Vec<CompiledRegRef>,
     memory_writes: Vec<PackedOp>,
+    initial: PackedInitialState,
     /// Memory index → its write clock's signal index (one clock per memory).
     mem_clocks: HashMap<usize, usize>,
     next_signal_offset: usize,
@@ -12407,8 +12370,23 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_contexts(&mut self) {
+        // Parents precede children. Edges on a connected clock port refer to
+        // the driving signal, even across several levels of hierarchy.
+        let mut clock_source: Vec<_> = (0..self.signals.len()).collect();
         for instance in 0..self.contexts.len() {
             let module = self.contexts[instance].module.clone();
+            for init in &module.initial_register_values {
+                if let Some(index) = self.signal_index(instance, init.signal, &module) {
+                    let value = fit_u128(init.value as u128, self.signals[index].layout.ty);
+                    self.initial.registers.push((index, value));
+                }
+            }
+            for init in &module.initial_memory_values {
+                if let Some(index) = self.memory_index(instance, init.mem, &module) {
+                    let value = fit_u128(init.value as u128, self.memories[index].data_layout.ty);
+                    self.initial.memories.push((index, init.addr, value));
+                }
+            }
             for assignment in &module.assignments {
                 let Some(dst) = self.signal_index(instance, assignment.dst, &module) else {
                     continue;
@@ -12437,6 +12415,7 @@ impl<'a> Lowering<'a> {
                                 self.signal_index(child_instance, port.handle, &child_module),
                                 self.signal_index(instance, connection.signal, &module),
                             ) {
+                                clock_source[dst] = clock_source[src];
                                 self.assignments.push(FlatAssignment {
                                     dst,
                                     expr: self.signal_expr(src),
@@ -12467,7 +12446,8 @@ impl<'a> Lowering<'a> {
                     .reset
                     .as_ref()
                     .and_then(|reset| self.lower_reset(instance, &module, reg, reset));
-                let clock = self.signal_index(instance, reg.clock, &module);
+                let clock = self.signal_index(instance, reg.clock, &module)
+                    .map(|index| clock_source[index]);
                 self.registers.push(CompiledRegRef {
                     signal,
                     next,
@@ -12479,8 +12459,14 @@ impl<'a> Lowering<'a> {
                 if let Some(op) = self.lower_memory_write(instance, &module, write) {
                     if let PackedOp::MemoryWrite { memory, .. } = &op {
                         if let Some(clk) = self.signal_index(instance, write.clock, &module) {
-                            // One clock per memory (the common case); first wins.
-                            self.mem_clocks.entry(*memory).or_insert(clk);
+                            let clock = clock_source[clk];
+                            if *self.mem_clocks.entry(*memory).or_insert(clock) != clock {
+                                self.diagnostics.push(Diagnostic::new(
+                                    "E_SIM_IR_MEMORY_CLOCKS",
+                                    format!("packed memory {} has multiple write clocks",
+                                        self.memories[*memory].name),
+                                ));
+                            }
                         }
                     }
                     self.memory_writes.push(op);
@@ -12788,7 +12774,10 @@ fn assignment_level(
     level
 }
 
-fn schedule_async_resets(registers: &[CompiledRegRef]) -> Vec<PackedPacket> {
+fn schedule_async_resets(
+    registers: &[CompiledRegRef],
+    comb: &[PackedPacket],
+) -> Vec<PackedPacket> {
     let ops = registers
         .iter()
         .filter_map(|reg| {
@@ -12807,10 +12796,36 @@ fn schedule_async_resets(registers: &[CompiledRegRef]) -> Vec<PackedPacket> {
         })
         .collect::<Vec<_>>();
     if ops.is_empty() {
-        Vec::new()
-    } else {
-        vec![PackedPacket { ops }]
+        return Vec::new();
     }
+
+    // A child's reset port (or a decoded reset) can itself be combinational.
+    // Evaluate its fan-in first, then apply resets, then the regular comb pass
+    // sees the new register values. Direct top-level resets need no prefix.
+    let mut needed: HashSet<_> = registers
+        .iter()
+        .filter_map(|reg| reg.reset.as_ref())
+        .filter(|r| r.kind == ResetKind::Async)
+        .map(|r| r.signal)
+        .collect();
+    let mut prefix = Vec::new();
+    for packet in comb.iter().rev() {
+        let mut selected = Vec::new();
+        for op in &packet.ops {
+            if let PackedOp::Assign { dst, expr } = op {
+                if needed.contains(dst) {
+                    collect_expr_signal_deps(expr, &mut needed);
+                    selected.push(op.clone());
+                }
+            }
+        }
+        if !selected.is_empty() {
+            prefix.push(PackedPacket { ops: selected });
+        }
+    }
+    prefix.reverse();
+    prefix.push(PackedPacket { ops });
+    prefix
 }
 
 fn schedule_tick_next(registers: &[CompiledRegRef]) -> Vec<PackedPacket> {
