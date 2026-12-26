@@ -2295,7 +2295,7 @@
             Some("GenParam"),
         )
         .unwrap();
-        let mut sim = Simulator::new(&imported.design, "GenParam").unwrap();
+        let sim = Simulator::new(&imported.design, "GenParam").unwrap();
         let o = signal(&imported, "GenParam", "o");
         assert_eq!(sim.get(o), 21);
     }
@@ -2360,7 +2360,7 @@
         else {
             panic!("expected always_comb item");
         };
-        let SvStmt::Case { kind, expr, items } = &stmts[0] else {
+        let SvStmt::Case { kind, expr, items, .. } = &stmts[0] else {
             panic!("expected case statement");
         };
         assert_eq!(*kind, SvCaseKind::Normal);

@@ -101,7 +101,7 @@ pub enum SvDeclKind {
     Reg,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SvType {
     pub width: Width,
     pub signed: bool,
@@ -171,6 +171,9 @@ pub enum SvStmt {
     },
     Case {
         kind: SvCaseKind,
+        /// Explicit synthesis assumption for an otherwise uncovered selector.
+        #[serde(default)]
+        full_case: bool,
         expr: SvExpr,
         items: Vec<SvCaseItem>,
     },
@@ -275,6 +278,15 @@ pub enum SvLvalue {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SvExpr {
     Ident(String),
+    /// Unbased unsized literal. One bit when self-determined, otherwise
+    /// replicated to the context width. Unknowns use the two-state zero.
+    Fill(bool),
+    /// Implicit assignment conversion preserved when lowering a temporary or
+    /// splitting a concatenated lvalue into several assignments.
+    Resize {
+        ty: SvType,
+        expr: Box<SvExpr>,
+    },
     Lit {
         value: u128,
         width: Width,

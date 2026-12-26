@@ -1467,6 +1467,7 @@ dependencies = [
  "rrtl-sv",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

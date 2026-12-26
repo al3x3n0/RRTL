@@ -5,7 +5,7 @@ use rrtl_ir::{ErrorReport, Width};
 
 use crate::ast::*;
 use crate::err;
-use crate::lower::{const_eval, iface_array_ref, resize_u128_to_width};
+use crate::lower::{const_eval, const_type, iface_array_ref, resize_u128_to_width};
 
 /// Separator joining an interface-instance name with a member name when an
 /// interface is flattened into individual signals (`bus` + `req_valid` →
@@ -45,6 +45,7 @@ struct IfaceMember {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
+    FullCase,
     Ident(String),
     Num(String),
     Str(String),
@@ -52,16 +53,14 @@ enum Token {
     Eof,
 }
 
-struct Lexer<'a> {
-    source: &'a str,
+struct Lexer {
     chars: Vec<char>,
     pos: usize,
 }
 
-impl<'a> Lexer<'a> {
-    fn new(source: &'a str) -> Self {
+impl Lexer {
+    fn new(source: &str) -> Self {
         Self {
-            source,
             chars: source.chars().collect(),
             pos: 0,
         }
@@ -70,7 +69,7 @@ impl<'a> Lexer<'a> {
     fn tokenize(mut self) -> Result<Vec<Token>, ErrorReport> {
         let mut tokens = Vec::new();
         loop {
-            self.skip_ws_and_comments()?;
+            let full_case = self.skip_ws_and_comments()?;
             let Some(ch) = self.peek_char() else {
                 break;
             };
@@ -80,7 +79,11 @@ impl<'a> Lexer<'a> {
                 while self.peek_char().is_some_and(is_ident_continue) {
                     self.pos += 1;
                 }
-                tokens.push(Token::Ident(self.slice(start)));
+                let ident = self.slice(start);
+                if full_case && matches!(ident.as_str(), "case" | "casez" | "casex" | "unique" | "unique0" | "priority") {
+                    tokens.push(Token::FullCase);
+                }
+                tokens.push(Token::Ident(ident));
             } else if ch.is_ascii_digit() {
                 let start = self.pos;
                 self.pos += 1;
@@ -90,7 +93,11 @@ impl<'a> Lexer<'a> {
                 {
                     self.pos += 1;
                 }
-                if self.slice(start).contains('\'') && self.peek_char() == Some('-') {
+                // Accept the legacy 8'sd-1 spelling, but do not swallow
+                // subtraction following a complete literal such as 4'd3-4'd1.
+                if self.peek_char() == Some('-')
+                    && self.slice(start).to_ascii_lowercase().ends_with("'sd")
+                {
                     self.pos += 1;
                     while self
                         .peek_char()
@@ -158,7 +165,8 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 
-    fn skip_ws_and_comments(&mut self) -> Result<(), ErrorReport> {
+    fn skip_ws_and_comments(&mut self) -> Result<bool, ErrorReport> {
+        let mut full_case = false;
         loop {
             while self.peek_char().is_some_and(char::is_whitespace) {
                 self.pos += 1;
@@ -180,18 +188,23 @@ impl<'a> Lexer<'a> {
             } else if self.peek_two().as_deref() == Some("(*")
                 && self.chars.get(self.pos + 2) != Some(&')')
             {
-                // attribute instance `(* ... *)` — skipped like a comment.
+                // attribute instance `(* ... *)` — preserve the full_case assumption.
                 // (Not `(*)`, which is the `always @(*)` sensitivity list.)
                 self.pos += 2;
+                let start = self.pos;
                 while self.pos + 1 < self.chars.len() && self.peek_two().as_deref() != Some("*)") {
                     self.pos += 1;
                 }
                 if self.pos + 1 >= self.chars.len() {
                     return Err(err("E_SV_LEX", "unterminated attribute `(* ... *)`"));
                 }
+                full_case |= self.slice(start).split(',').any(|attr| {
+                    let mut parts = attr.splitn(2, '=').map(str::trim);
+                    parts.next() == Some("full_case") && matches!(parts.next(), None | Some("1"))
+                });
                 self.pos += 2;
             } else {
-                return Ok(());
+                return Ok(full_case);
             }
         }
     }
@@ -249,10 +262,40 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// Untyped overrides with equal bits but different widths or signedness can
+/// elaborate to different circuits. Keep the type in the specialization key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ParamValue {
+    pub(crate) bits: u128,
+    ty: SvType,
+}
+
+impl ParamValue {
+    pub(crate) fn evaluate(expr: &SvExpr, consts: &HashMap<String, u128>) -> Result<Self, ErrorReport> {
+        let ty = const_type(expr, consts)?;
+        Ok(Self {
+            bits: const_eval(expr, consts)?,
+            ty: SvType { width: ty.width, signed: ty.is_signed() },
+        })
+    }
+
+    fn literal(self) -> SvExpr {
+        SvExpr::Lit { value: self.bits, width: self.ty.width, signed: self.ty.signed }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParamType {
+    // A signedness alone leaves the width to the expression.
+    width: Option<Width>,
+    signed: bool,
+}
+
 pub(crate) struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     consts: HashMap<String, u128>,
+    param_types: HashMap<String, SvType>,
     types: HashMap<String, SvType>,
     /// Packed-struct layouts: type name → fields `(name, width)` in declaration
     /// order (first field occupies the most-significant bits).
@@ -262,7 +305,7 @@ pub(crate) struct Parser {
     var_struct: HashMap<String, String>,
     /// Package contents flattened into global namespaces (declared once, visible
     /// to every module): constants, types, and struct layouts.
-    package_consts: HashMap<String, u128>,
+    package_consts: HashMap<String, ParamValue>,
     package_types: HashMap<String, SvType>,
     package_structs: HashMap<String, Vec<(String, Width)>>,
     /// Interface definitions (global — declared once, used by many modules).
@@ -283,8 +326,8 @@ pub(crate) struct Parser {
     /// Per-instance interface parameter overrides (`bus` → [(param, value)]), so a
     /// `.bus(bus)` connection can forward them to the connected child instance.
     iface_inst_overrides: HashMap<String, Vec<(String, u128)>>,
-    module_param_overrides: HashMap<String, HashMap<String, u128>>,
-    active_param_overrides: HashMap<String, u128>,
+    module_param_overrides: HashMap<String, HashMap<String, ParamValue>>,
+    active_param_overrides: HashMap<String, ParamValue>,
 }
 
 impl Parser {
@@ -294,14 +337,13 @@ impl Parser {
 
     pub(crate) fn new_with_module_param_overrides(
         source: &str,
-        module_param_overrides: HashMap<String, HashMap<String, u128>>,
+        module_param_overrides: HashMap<String, HashMap<String, ParamValue>>,
     ) -> Result<Self, ErrorReport> {
-        let lexer = Lexer::new(source);
-        let _ = lexer.source;
         Ok(Self {
             tokens: Lexer::new(source).tokenize()?,
             pos: 0,
             consts: HashMap::new(),
+            param_types: HashMap::new(),
             types: HashMap::new(),
             structs: HashMap::new(),
             var_struct: HashMap::new(),
@@ -351,6 +393,8 @@ impl Parser {
     /// variants, and types are flattened into the global namespaces so that both
     /// `pkg::NAME` and (after `import pkg::*`) bare `NAME` resolve.
     fn parse_package(&mut self) -> Result<(), ErrorReport> {
+        self.param_types.clear();
+        self.active_param_overrides.clear();
         self.expect_ident_value("package")?;
         let _name = self.expect_ident()?;
         self.expect_sym(";")?;
@@ -359,9 +403,8 @@ impl Parser {
                 return Err(err("E_SV_PACKAGE", "unterminated package"));
             }
             if self.peek_ident_value("parameter") || self.peek_ident_value("localparam") {
-                let param = self.parse_param_decl(true)?;
-                let value = const_eval(&param.value, &self.consts)?;
-                self.consts.insert(param.name.clone(), value);
+                let param = self.parse_param_decl()?;
+                let value = ParamValue::evaluate(&param.value, &self.consts)?;
                 self.package_consts.insert(param.name, value);
             } else if self.peek_ident_value("typedef") {
                 let td = self.parse_typedef()?;
@@ -374,7 +417,7 @@ impl Parser {
                         None => next,
                     };
                     self.consts.insert(variant.clone(), value);
-                    self.package_consts.insert(variant.clone(), value);
+                    self.package_consts.insert(variant.clone(), ParamValue { bits: value, ty: td.ty });
                     next = value.wrapping_add(1);
                 }
                 if let Some(fields) = self.structs.get(&td.name) {
@@ -397,6 +440,7 @@ impl Parser {
     }
 
     fn parse_module(&mut self) -> Result<SvModule, ErrorReport> {
+        self.param_types.clear();
         self.consts.clear();
         self.types.clear();
         self.structs.clear();
@@ -410,7 +454,7 @@ impl Parser {
         self.consts.extend(
             self.package_consts
                 .iter()
-                .map(|(name, value)| (name.clone(), *value)),
+                .map(|(name, value)| (name.clone(), value.bits)),
         );
         self.types
             .extend(self.package_types.iter().map(|(n, t)| (n.clone(), *t)));
@@ -426,7 +470,7 @@ impl Parser {
         self.consts.extend(
             self.active_param_overrides
                 .iter()
-                .map(|(name, value)| (name.clone(), *value)),
+                .map(|(name, value)| (name.clone(), value.bits)),
         );
         let mut params = if self.eat_sym("#") {
             self.parse_parameter_port_list()?
@@ -489,7 +533,7 @@ impl Parser {
             return Ok(SvItem::Generate(Vec::new()));
         }
         if self.peek_ident_value("parameter") || self.peek_ident_value("localparam") {
-            return Ok(SvItem::Param(self.parse_param_decl(true)?));
+            return Ok(SvItem::Param(self.parse_param_decl()?));
         }
         if self.peek_ident_value("genvar") {
             self.pos += 1;
@@ -832,6 +876,8 @@ impl Parser {
         // earlier ones); only `#()` params are overridable.
         let mut params: Vec<SvParam> = Vec::new();
         let saved_consts = self.consts.clone();
+        let saved_types = std::mem::take(&mut self.param_types);
+        self.active_param_overrides.clear();
         if self.eat_sym("#") {
             params = self.parse_parameter_port_list()?;
             for param in &params {
@@ -854,7 +900,7 @@ impl Parser {
                 let (mp_name, dirs) = self.parse_modport()?;
                 modports.insert(mp_name, dirs);
             } else if self.peek_ident_value("parameter") || self.peek_ident_value("localparam") {
-                let param = self.parse_param_decl(true)?;
+                let param = self.parse_param_decl()?;
                 let value = const_eval(&param.value, &self.consts)?;
                 self.consts.insert(param.name.clone(), value);
                 params.push(param);
@@ -863,6 +909,7 @@ impl Parser {
             }
         }
         self.consts = saved_consts;
+        self.param_types = saved_types;
         self.interfaces.insert(
             name,
             IfaceDef {
@@ -1024,7 +1071,7 @@ impl Parser {
             let effective = self
                 .active_param_overrides
                 .get(&param.name)
-                .copied()
+                .map(|value| value.bits)
                 .unwrap_or(default);
             overrides.insert(param.name.clone(), effective);
             if i < def.overridable {
@@ -1166,15 +1213,17 @@ impl Parser {
     fn parse_parameter_port_list(&mut self) -> Result<Vec<SvParam>, ErrorReport> {
         self.expect_sym("(")?;
         let mut params = Vec::new();
+        let mut ty = None;
         if self.eat_sym(")") {
             return Ok(params);
         }
         loop {
-            if self.peek_ident_value("parameter") || self.peek_ident_value("localparam") {
-                params.push(self.parse_param_decl(false)?);
-            } else {
-                params.push(self.parse_param_body()?);
+            let new_decl = self.eat_ident_value("parameter") || self.eat_ident_value("localparam");
+            let explicit = self.parse_optional_param_type()?;
+            if new_decl || explicit.is_some() {
+                ty = explicit;
             }
+            params.push(self.parse_param_body(ty)?);
             if self.eat_sym(")") {
                 break;
             }
@@ -1183,75 +1232,63 @@ impl Parser {
         Ok(params)
     }
 
-    fn parse_param_decl(&mut self, expect_semicolon: bool) -> Result<SvParam, ErrorReport> {
+    fn parse_param_decl(&mut self) -> Result<SvParam, ErrorReport> {
         if !self.eat_ident_value("parameter") {
             self.expect_ident_value("localparam")?;
         }
-        let param = self.parse_param_body()?;
-        if expect_semicolon {
-            self.expect_sym(";")?;
-        }
+        let ty = self.parse_optional_param_type()?;
+        let param = self.parse_param_body(ty)?;
+        self.expect_sym(";")?;
         Ok(param)
     }
 
-    fn parse_param_body(&mut self) -> Result<SvParam, ErrorReport> {
-        self.skip_optional_param_type()?;
+    fn parse_param_body(&mut self, declared: Option<ParamType>) -> Result<SvParam, ErrorReport> {
         let name = self.expect_ident()?;
         self.expect_sym("=")?;
-        let default_value = self.parse_expr()?;
-        let (value, evaluated) = if let Some(overridden) = self.active_param_overrides.get(&name) {
-            (
-                SvExpr::Lit {
-                    value: *overridden,
-                    width: 32,
-                    signed: false,
-                },
-                *overridden,
-            )
-        } else {
-            // A generate-scope localparam may depend on a genvar that is unknown
-            // until generate unrolling — defer evaluation in that case (it will be
-            // resolved per-iteration during generate expansion).
-            match const_eval(&default_value, &self.consts) {
-                Ok(evaluated) => {
-                    self.consts.insert(name.clone(), evaluated);
-                    return Ok(SvParam {
-                        name,
-                        value: SvExpr::Lit {
-                            value: evaluated,
-                            width: 32,
-                            signed: false,
-                        },
-                    });
-                }
-                Err(_) => return Ok(SvParam { name, value: default_value }),
-            }
-        };
-        self.consts.insert(name.clone(), evaluated);
+        let default = self.parse_expr()?;
+        let mut value = self.active_param_overrides.get(&name)
+            .map(|v| v.literal()).unwrap_or(default);
+        if let Some(decl) = declared {
+            let width = match decl.width {
+                Some(w) => w,
+                None => const_type(&value, &self.consts)?.width,
+            };
+            let ty = SvType { width, signed: decl.signed };
+            value = SvExpr::Resize { ty, expr: Box::new(value) };
+        }
+        // A generate-scope value may depend on a genvar. Keep the typed
+        // expression until unrolling if it cannot be folded here.
+        if let Ok(resolved) = ParamValue::evaluate(&value, &self.consts) {
+            self.consts.insert(name.clone(), resolved.bits);
+            self.param_types.insert(name.clone(), resolved.ty);
+            value = resolved.literal();
+        }
         Ok(SvParam { name, value })
     }
 
-    fn skip_optional_param_type(&mut self) -> Result<(), ErrorReport> {
-        if self.eat_ident_value("int") || self.eat_ident_value("integer") {
-            return Ok(());
-        }
-        // `parameter string X = "..."` — string literals lower to packed bit
-        // vectors, so a string param is just a (wide) constant; skip the keyword.
+    fn parse_optional_param_type(&mut self) -> Result<Option<ParamType>, ErrorReport> {
         if self.eat_ident_value("string") {
-            return Ok(());
+            return Ok(None); // String literals already carry their packed width.
         }
-        if self.peek_ident_value("logic")
-            || self.peek_ident_value("wire")
-            || self.peek_ident_value("reg")
-            || self.peek_ident_value("bit")
-        {
-            self.pos += 1;
-        }
-        // optional signedness then an optional packed range, e.g. `parameter [0:0] X`
-        self.eat_ident_value("signed");
-        self.eat_ident_value("unsigned");
-        let _ = self.parse_optional_range()?;
-        Ok(())
+        let integer = self.eat_ident_value("int") || self.eat_ident_value("integer");
+        let scalar = !integer && (self.eat_ident_value("logic") || self.eat_ident_value("wire")
+            || self.eat_ident_value("reg") || self.eat_ident_value("bit"));
+        let signed = if self.eat_ident_value("signed") {
+            Some(true)
+        } else if self.eat_ident_value("unsigned") {
+            Some(false)
+        } else {
+            None
+        };
+        let width = if integer {
+            Some(32)
+        } else {
+            self.parse_optional_range()?.or_else(|| scalar.then_some(1))
+        };
+        Ok((width.is_some() || signed.is_some()).then_some(ParamType {
+            width,
+            signed: signed.unwrap_or(integer),
+        }))
     }
 
     fn parse_ansi_port_decl(&mut self) -> Result<SvDecl, ErrorReport> {
@@ -1841,27 +1878,21 @@ impl Parser {
                 else_stmts,
             });
         }
-        if self.peek_ident_value("unique")
-            || self.peek_ident_value("unique0")
-            || self.peek_ident_value("priority")
-        {
+        let full_case = matches!(self.peek(), Token::FullCase);
+        if full_case {
             self.next();
-            if self.peek_ident_value("case")
-                || self.peek_ident_value("casez")
-                || self.peek_ident_value("casex")
-            {
-                return self.parse_case_stmt();
-            }
+        }
+        let qualified = self.eat_ident_value("unique")
+            || self.eat_ident_value("unique0")
+            || self.eat_ident_value("priority");
+        if self.peek_ident_value("case") || self.peek_ident_value("casez") || self.peek_ident_value("casex") {
+            return self.parse_case_stmt(full_case);
+        }
+        if qualified {
             return Err(err(
                 "E_SV_PARSE",
                 "unique/priority statement qualifier is only supported before case",
             ));
-        }
-        if self.peek_ident_value("case") {
-            return self.parse_case_stmt();
-        }
-        if self.peek_ident_value("casez") || self.peek_ident_value("casex") {
-            return self.parse_case_stmt();
         }
         if matches!(self.peek(), Token::Ident(_)) && self.peek_next_sym(":") {
             return self.parse_property_stmt();
@@ -2035,7 +2066,7 @@ impl Parser {
         }
     }
 
-    fn parse_case_stmt(&mut self) -> Result<SvStmt, ErrorReport> {
+    fn parse_case_stmt(&mut self, full_case: bool) -> Result<SvStmt, ErrorReport> {
         let kind = if self.eat_ident_value("case") {
             SvCaseKind::Normal
         } else if self.eat_ident_value("casez") {
@@ -2072,7 +2103,7 @@ impl Parser {
                 is_default: false,
             });
         }
-        Ok(SvStmt::Case { kind, expr, items })
+        Ok(SvStmt::Case { kind, full_case, expr, items })
     }
 
     fn parse_case_label(&mut self, kind: SvCaseKind) -> Result<SvCaseLabel, ErrorReport> {
@@ -2405,24 +2436,18 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<SvExpr, ErrorReport> {
         match self.next().clone() {
             Token::Ident(name) => {
-                // `pkg::name` — package-scoped reference. Package members are
-                // flattened into the global tables, so the qualifier is dropped.
-                let name = if self.eat_sym("::") {
-                    self.expect_ident()?
-                } else {
-                    name
-                };
-                // Package constants (localparams + enum variants) fold to literals
-                // here so they survive to lowering, like module-level enum consts.
-                if let Some(value) = self.package_consts.get(&name) {
-                    let width = (128 - value.leading_zeros()).max(32) as Width;
-                    return Ok(SvExpr::Lit {
-                        value: *value,
-                        width,
-                        signed: false,
-                    });
+                let scoped = self.eat_sym("::");
+                let name = if scoped { self.expect_ident()? } else { name };
+                // Keep interface member ranges symbolic so instance overrides
+                // still resolve them. A local parameter shadows a package name.
+                if !scoped {
+                    if let Some(&ty) = self.param_types.get(&name) {
+                        return Ok(SvExpr::Resize { ty, expr: Box::new(SvExpr::Ident(name)) });
+                    }
                 }
-                // `name(args)` is a user-function call; `name` alone is an identifier.
+                if let Some(value) = self.package_consts.get(&name) {
+                    return Ok(value.literal());
+                }
                 if self.eat_sym("(") {
                     let mut args = Vec::new();
                     if !self.eat_sym(")") {
@@ -2455,21 +2480,13 @@ impl Parser {
                 })
             }
             Token::Sym(sym) if sym == "'" => {
-                // Unsized fill literals `'0` / `'1` / `'x` / `'z`. Width is context-
-                // determined; coercion truncates to the target. `'1` is all-ones,
-                // so use a max-width value that masks down to all-ones anywhere.
-                let fill = self.next().clone();
-                let all_ones = matches!(&fill, Token::Num(n) if n == "1");
-                let (value, width) = if all_ones {
-                    (u128::MAX, 128)
-                } else {
-                    (0, 1)
-                };
-                Ok(SvExpr::Lit {
-                    value,
-                    width,
-                    signed: false,
-                })
+                match self.next() {
+                    Token::Num(n) if n == "0" || n == "1" => Ok(SvExpr::Fill(n == "1")),
+                    Token::Ident(n) if matches!(n.as_str(), "x" | "X" | "z" | "Z") => {
+                        Ok(SvExpr::Fill(false))
+                    }
+                    _ => Err(err("E_SV_CONST", "expected '0, '1, 'x or 'z")),
+                }
             }
             Token::Sym(sym) if sym == "$" => {
                 let func = self.expect_ident()?;
@@ -2776,6 +2793,7 @@ impl Token {
         match self {
             Token::Ident(value) | Token::Num(value) | Token::Sym(value) => value.clone(),
             Token::Str(value) => format!("\"{value}\""),
+            Token::FullCase => "(* full_case *)".to_string(),
             Token::Eof => "<eof>".to_string(),
         }
     }
@@ -2884,7 +2902,9 @@ fn parse_number_parts(raw: &str) -> Result<(u128, Width, bool), ErrorReport> {
         let value = raw
             .parse::<u128>()
             .map_err(|_| err("E_SV_CONST", format!("invalid number `{raw}`")))?;
-        Ok((value, 32, false))
+        // An unsized decimal integer is signed and at least 32 bits.
+        let width = (129 - value.leading_zeros()).clamp(32, 128);
+        Ok((value, width, true))
     }
 }
 

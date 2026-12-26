@@ -9,8 +9,10 @@ use rrtl_ir::{ErrorReport, Signedness, Width};
 
 use crate::ast::*;
 use crate::err;
-use crate::parser::Parser;
+use crate::parser::{ParamValue, Parser};
 use crate::SV_FOR_UNROLL_LIMIT;
+
+mod process;
 
 pub fn import_source(source: SvSource, top: Option<&str>) -> Result<SvImport, ErrorReport> {
     if source.modules.is_empty() {
@@ -134,7 +136,7 @@ pub(crate) fn specialize_source(source_text: &str, source: SvSource) -> Result<S
         })
         .collect::<HashMap<_, _>>();
     let mut occupied_names = original_modules.clone();
-    let mut specializations = HashMap::<(String, Vec<(String, u128)>), String>::new();
+    let mut specializations = HashMap::<(String, Vec<(String, ParamValue)>), String>::new();
     let mut modules = source.modules;
     let mut index = 0usize;
 
@@ -203,7 +205,7 @@ fn eval_param_overrides(
     instance: &SvInstance,
     consts: &HashMap<String, u128>,
     base_param_orders: &HashMap<String, Vec<String>>,
-) -> Result<Vec<(String, u128)>, ErrorReport> {
+) -> Result<Vec<(String, ParamValue)>, ErrorReport> {
     let mut seen = HashSet::new();
     let mut values = Vec::with_capacity(instance.params.len());
     let has_named = instance
@@ -249,7 +251,7 @@ fn eval_param_overrides(
             let SvParamOverride::Positional { value } = param else {
                 unreachable!("mixed overrides were rejected");
             };
-            values.push((order[index].clone(), const_eval(value, consts)?));
+            values.push((order[index].clone(), ParamValue::evaluate(value, consts)?));
         }
     } else {
         for param in &instance.params {
@@ -265,7 +267,7 @@ fn eval_param_overrides(
                     ),
                 ));
             }
-            values.push((name.clone(), const_eval(value, consts)?));
+            values.push((name.clone(), ParamValue::evaluate(value, consts)?));
         }
     }
     values.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
@@ -274,7 +276,7 @@ fn eval_param_overrides(
 
 fn validate_param_override_names(
     instance: &SvInstance,
-    values: &[(String, u128)],
+    values: &[(String, ParamValue)],
     base_param_names: &HashMap<String, HashSet<String>>,
 ) -> Result<(), ErrorReport> {
     let Some(names) = base_param_names.get(&instance.module) else {
@@ -298,7 +300,7 @@ fn parse_specialized_module(
     source_text: &str,
     base_name: &str,
     specialized_name: &str,
-    values: HashMap<String, u128>,
+    values: HashMap<String, ParamValue>,
 ) -> Result<SvModule, ErrorReport> {
     let mut overrides = HashMap::new();
     overrides.insert(base_name.to_string(), values);
@@ -319,12 +321,12 @@ fn parse_specialized_module(
 
 fn fresh_specialized_module_name(
     base: &str,
-    values: &[(String, u128)],
+    values: &[(String, ParamValue)],
     occupied: &mut HashSet<String>,
 ) -> String {
     let suffix = values
         .iter()
-        .map(|(name, value)| format!("{}_{}", sanitize_sv_name_part(name), value))
+        .map(|(name, value)| format!("{}_{}", sanitize_sv_name_part(name), value.bits))
         .collect::<Vec<_>>()
         .join("__");
     let first = if suffix.is_empty() {
@@ -475,7 +477,7 @@ fn subst(
             })?;
             inline_call(func, &new_args, functions)?
         }
-        SvExpr::Lit { .. } => expr.clone(),
+        SvExpr::Lit { .. } | SvExpr::Fill(_) => expr.clone(),
         SvExpr::Unary { op, expr } => SvExpr::Unary { op: *op, expr: Box::new(s(expr)?) },
         SvExpr::Binary { op, lhs, rhs } => SvExpr::Binary {
             op: *op,
@@ -494,6 +496,7 @@ fn subst(
             SvExpr::Repeat { count: *count, expr: Box::new(s(expr)?) }
         }
         SvExpr::Cast { signed, expr } => SvExpr::Cast { signed: *signed, expr: Box::new(s(expr)?) },
+        SvExpr::Resize { ty, expr } => SvExpr::Resize { ty: *ty, expr: Box::new(s(expr)?) },
         SvExpr::Index { expr, index } => SvExpr::Index { expr: Box::new(s(expr)?), index: *index },
         SvExpr::Slice { expr, msb, lsb } => {
             SvExpr::Slice { expr: Box::new(s(expr)?), msb: *msb, lsb: *lsb }
@@ -572,12 +575,12 @@ fn rewrite_stmt(
             step: step.clone(),
             body: body.iter().map(&rs).collect::<Result<Vec<_>, _>>()?,
         },
-        SvStmt::Case { kind, expr, items } => {
+        SvStmt::Case { kind, full_case, expr, items } => {
             let mut new_items = Vec::new();
             for it in items {
                 new_items.push(rewrite_case_item(it, functions)?);
             }
-            SvStmt::Case { kind: *kind, expr: ie(expr)?, items: new_items }
+            SvStmt::Case { kind: *kind, full_case: *full_case, expr: ie(expr)?, items: new_items }
         }
         SvStmt::Assert { name, cond, message } => SvStmt::Assert {
             name: name.clone(),
@@ -651,7 +654,7 @@ fn lower_module(
     }
     let items = expand_generate_items(&module.items, &consts)?;
     let items = expand_functions(items)?; // inline function calls, drop defs
-    let ff_targets = always_ff_register_targets(&items);
+    let ff_targets = process::clocked_targets(&items);
     let mut occupied_names = module_signal_names(&items);
     for item in &items {
         match item {
@@ -784,10 +787,14 @@ fn lower_module(
                 )?;
             }
             SvItem::AlwaysComb(stmts) => {
-                lower_always_comb(stmts, &symbols, &consts, &mut builder)?;
+                process::lower(
+                    stmts, None, &symbols, &consts, &mut builder, &mut occupied_names,
+                )?;
             }
             SvItem::AlwaysFf(always) => {
-                lower_always_ff(always, &symbols, &consts, &ff_targets, &mut builder)?;
+                process::lower(
+                    &always.body, Some(always), &symbols, &consts, &mut builder, &mut occupied_names,
+                )?;
             }
             SvItem::Instance(instance) => {
                 if !defined.contains(&instance.module)
@@ -1131,8 +1138,9 @@ fn substitute_stmts(
                     step: substitute_for_step(step, consts, renames)?,
                     body: substitute_stmts(body, consts, renames)?,
                 },
-                SvStmt::Case { kind, expr, items } => SvStmt::Case {
+                SvStmt::Case { kind, full_case, expr, items } => SvStmt::Case {
                     kind: *kind,
+                    full_case: *full_case,
                     expr: substitute_expr(expr, consts, renames)?,
                     items: items
                         .iter()
@@ -1260,19 +1268,11 @@ fn substitute_expr(
             .get(name)
             .map(|value| SvExpr::Lit {
                 value: *value,
-                width: 32,
+                width: (128 - value.leading_zeros()).max(32),
                 signed: false,
             })
             .unwrap_or_else(|| SvExpr::Ident(rename_ident(name, renames))),
-        SvExpr::Lit {
-            value,
-            width,
-            signed,
-        } => SvExpr::Lit {
-            value: *value,
-            width: *width,
-            signed: *signed,
-        },
+        SvExpr::Lit { .. } | SvExpr::Fill(_) => expr.clone(),
         SvExpr::Unary { op, expr } => SvExpr::Unary {
             op: *op,
             expr: Box::new(substitute_expr(expr, consts, renames)?),
@@ -1303,6 +1303,10 @@ fn substitute_expr(
         },
         SvExpr::Cast { signed, expr } => SvExpr::Cast {
             signed: *signed,
+            expr: Box::new(substitute_expr(expr, consts, renames)?),
+        },
+        SvExpr::Resize { ty, expr } => SvExpr::Resize {
+            ty: *ty,
             expr: Box::new(substitute_expr(expr, consts, renames)?),
         },
         SvExpr::Index { expr, index } => SvExpr::Index {
@@ -1543,8 +1547,7 @@ fn synthesize_instance_input(
 ) -> Result<Signal, ErrorReport> {
     let name = fresh_sv_inst_wire_name(&instance.name, &connection.port, occupied_names);
     let signal = builder.wire(name, ty);
-    let expr_ty = sv_expr_type(&connection.expr, symbols, consts)?;
-    let expr = coerce_expr_to_type(lower_expr(&connection.expr, symbols, consts)?, expr_ty, ty);
+    let expr = lower_assignment(&connection.expr, ty, symbols, consts)?;
     builder.assign(signal, expr);
     Ok(signal)
 }
@@ -1584,184 +1587,6 @@ fn fresh_sv_inst_wire_name(
     }
 }
 
-/// The variables an always_ff makes into CLOCKED REGISTERS. A `<=` (non-blocking)
-/// target is always a register. A `=` (blocking) target is a register only if it
-/// is READ BEFORE it is WRITTEN in the block (so it carries state, e.g.
-/// `count = count + 1`); a blocking temp that is written before any read (e.g.
-/// crc32's `c = crc; … ; crc <= c;`) is combinational — Verilog `reg` is just a
-/// variable, and blocking assignments forward-substitute into later reads.
-fn always_ff_register_targets(items: &[SvItem]) -> HashSet<String> {
-    let mut regs = HashSet::new();
-    for item in items {
-        if let SvItem::AlwaysFf(always) = item {
-            let mut blocking = HashSet::new();
-            collect_blocking_names(&always.body, &mut blocking);
-            let mut written = HashSet::new();
-            walk_register_targets(&always.body, &blocking, &mut written, &mut regs);
-        }
-    }
-    regs
-}
-
-fn lvalue_name(lv: &SvLvalue) -> String {
-    match lv {
-        SvLvalue::Signal(n)
-        | SvLvalue::Bit { name: n, .. }
-        | SvLvalue::Slice { name: n, .. }
-        | SvLvalue::Memory { name: n, .. }
-        | SvLvalue::Memory2D { name: n, .. } => n.clone(),
-    }
-}
-
-fn lvalue_index_reads(lv: &SvLvalue, out: &mut HashSet<String>) {
-    match lv {
-        SvLvalue::Bit { index, .. } => expr_reads(index, out),
-        SvLvalue::Slice { msb, lsb, .. } => {
-            expr_reads(msb, out);
-            expr_reads(lsb, out);
-        }
-        SvLvalue::Memory { addr, .. } => expr_reads(addr, out),
-        SvLvalue::Memory2D { outer, inner, .. } => {
-            expr_reads(outer, out);
-            expr_reads(inner, out);
-        }
-        SvLvalue::Signal(_) => {}
-    }
-}
-
-fn expr_reads(e: &SvExpr, out: &mut HashSet<String>) {
-    match e {
-        SvExpr::Ident(n) => {
-            out.insert(n.clone());
-        }
-        SvExpr::Lit { .. } => {}
-        SvExpr::Unary { expr, .. }
-        | SvExpr::Cast { expr, .. }
-        | SvExpr::Repeat { expr, .. }
-        | SvExpr::Index { expr, .. }
-        | SvExpr::Slice { expr, .. } => expr_reads(expr, out),
-        SvExpr::Binary { lhs, rhs, .. } => {
-            expr_reads(lhs, out);
-            expr_reads(rhs, out);
-        }
-        SvExpr::Ternary { cond, then_expr, else_expr } => {
-            expr_reads(cond, out);
-            expr_reads(then_expr, out);
-            expr_reads(else_expr, out);
-        }
-        SvExpr::Concat(parts) => parts.iter().for_each(|p| expr_reads(p, out)),
-        SvExpr::MemRead { name, addr } => {
-            out.insert(name.clone());
-            expr_reads(addr, out);
-        }
-        SvExpr::Bracket { expr, index } => {
-            expr_reads(expr, out);
-            expr_reads(index, out);
-        }
-        SvExpr::Call { args, .. } => args.iter().for_each(|a| expr_reads(a, out)),
-    }
-}
-
-fn collect_blocking_names(stmts: &[SvStmt], out: &mut HashSet<String>) {
-    for stmt in stmts {
-        match stmt {
-            SvStmt::Assign { dst, nonblocking: false, .. } => {
-                out.insert(lvalue_name(dst));
-            }
-            SvStmt::ConcatAssign { parts, nonblocking: false, .. } => {
-                for p in parts {
-                    out.insert(lvalue_name(p));
-                }
-            }
-            SvStmt::If { then_stmts, else_stmts, .. } => {
-                collect_blocking_names(then_stmts, out);
-                collect_blocking_names(else_stmts, out);
-            }
-            SvStmt::For { body, .. } => collect_blocking_names(body, out),
-            SvStmt::Case { items, .. } => {
-                for it in items {
-                    collect_blocking_names(&it.stmts, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Walk in execution order. A read of a blocking var not yet written this block
-/// marks it a register; `<=` targets are registers; `=` targets record a write.
-/// Conditional branches (if/case) use a branch-local write set (a var written in
-/// only one branch is not treated as unconditionally written).
-fn walk_register_targets(
-    stmts: &[SvStmt],
-    blocking: &HashSet<String>,
-    written: &mut HashSet<String>,
-    regs: &mut HashSet<String>,
-) {
-    let mark_reads = |reads: &HashSet<String>, written: &HashSet<String>, regs: &mut HashSet<String>| {
-        for n in reads {
-            if blocking.contains(n) && !written.contains(n) {
-                regs.insert(n.clone());
-            }
-        }
-    };
-    for stmt in stmts {
-        match stmt {
-            SvStmt::Assign { dst, nonblocking, expr } => {
-                let mut reads = HashSet::new();
-                expr_reads(expr, &mut reads);
-                lvalue_index_reads(dst, &mut reads);
-                mark_reads(&reads, written, regs);
-                let name = lvalue_name(dst);
-                if *nonblocking {
-                    regs.insert(name);
-                } else {
-                    written.insert(name);
-                }
-            }
-            SvStmt::ConcatAssign { parts, nonblocking, expr } => {
-                let mut reads = HashSet::new();
-                expr_reads(expr, &mut reads);
-                for p in parts {
-                    lvalue_index_reads(p, &mut reads);
-                }
-                mark_reads(&reads, written, regs);
-                for p in parts {
-                    let name = lvalue_name(p);
-                    if *nonblocking {
-                        regs.insert(name);
-                    } else {
-                        written.insert(name);
-                    }
-                }
-            }
-            SvStmt::If { cond, then_stmts, else_stmts } => {
-                let mut reads = HashSet::new();
-                expr_reads(cond, &mut reads);
-                mark_reads(&reads, written, regs);
-                let mut wt = written.clone();
-                walk_register_targets(then_stmts, blocking, &mut wt, regs);
-                let mut we = written.clone();
-                walk_register_targets(else_stmts, blocking, &mut we, regs);
-            }
-            SvStmt::For { body, .. } => {
-                // bounded loop: unrolls, so body writes persist into `written`.
-                walk_register_targets(body, blocking, written, regs);
-            }
-            SvStmt::Case { expr, items, .. } => {
-                let mut reads = HashSet::new();
-                expr_reads(expr, &mut reads);
-                mark_reads(&reads, written, regs);
-                for it in items {
-                    let mut wi = written.clone();
-                    walk_register_targets(&it.stmts, blocking, &mut wi, regs);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn module_signal_names(items: &[SvItem]) -> HashSet<String> {
     let mut names = HashSet::new();
     for item in items {
@@ -1786,46 +1611,6 @@ fn fresh_sv_reg_name(base: &str, occupied: &mut HashSet<String>) -> String {
             return candidate;
         }
         index += 1;
-    }
-}
-
-fn collect_stmt_signal_targets(stmts: &[SvStmt], targets: &mut HashSet<String>) {
-    for stmt in stmts {
-        match stmt {
-            SvStmt::Assign {
-                dst:
-                    SvLvalue::Signal(name) | SvLvalue::Bit { name, .. } | SvLvalue::Slice { name, .. },
-                ..
-            } => {
-                targets.insert(name.clone());
-            }
-            SvStmt::Assign { .. } => {}
-            SvStmt::ConcatAssign { parts, .. } => {
-                for part in parts {
-                    let (SvLvalue::Signal(name)
-                    | SvLvalue::Bit { name, .. }
-                    | SvLvalue::Slice { name, .. }
-                    | SvLvalue::Memory { name, .. }
-                    | SvLvalue::Memory2D { name, .. }) = part;
-                    targets.insert(name.clone());
-                }
-            }
-            SvStmt::If {
-                then_stmts,
-                else_stmts,
-                ..
-            } => {
-                collect_stmt_signal_targets(then_stmts, targets);
-                collect_stmt_signal_targets(else_stmts, targets);
-            }
-            SvStmt::For { body, .. } => collect_stmt_signal_targets(body, targets),
-            SvStmt::Case { items, .. } => {
-                for item in items {
-                    collect_stmt_signal_targets(&item.stmts, targets);
-                }
-            }
-            SvStmt::Assert { .. } | SvStmt::Cover { .. } | SvStmt::Nop => {}
-        }
     }
 }
 
@@ -1872,301 +1657,37 @@ impl CombState {
         }
         self.values.insert(name, expr);
     }
-
-    fn expr_for(
-        &self,
-        name: &str,
-        symbols: &Symbols,
-    ) -> Result<Expr, ErrorReport> {
-        if let Some(expr) = self.values.get(name) {
-            return Ok(expr.clone());
-        }
-        let signal = symbols
-            .get(name)
-            .filter(|symbol| !symbol.is_memory)
-            .ok_or_else(|| err("E_SV_LVALUE", format!("unknown signal `{name}`")))?
-            .signal;
-        Ok(signal.value())
-    }
 }
 
-fn lower_always_comb(
-    stmts: &[SvStmt],
-    symbols: &Symbols,
+/// Check the range before computing its width so an out-of-range index
+/// cannot wrap into an apparently valid destination.
+fn lvalue_slice(
+    msb: &SvExpr,
+    lsb: &SvExpr,
+    signal_width: Width,
     consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-) -> Result<(), ErrorReport> {
-    let mut state = CombState::default();
-    lower_comb_stmts(stmts, symbols, consts, builder, &mut state, None)?;
-    for name in &state.order {
-        let symbol = symbols
-            .get(name)
-            .filter(|symbol| !symbol.is_memory)
-            .ok_or_else(|| err("E_SV_LVALUE", format!("unknown signal `{name}`")))?;
-        let expr = state
-            .values
-            .get(name)
-            .cloned()
-            .ok_or_else(|| err("E_SV_ALWAYS_COMB", format!("missing value for `{name}`")))?;
-        builder.assign(
-            symbol.signal,
-            coerce_expr_to_signal_type(expr, symbol.signal, symbols)?,
-        );
+) -> Result<(Width, Width), ErrorReport> {
+    let msb = const_index(msb, consts, "E_SV_LVALUE")?;
+    let lsb = const_index(lsb, consts, "E_SV_LVALUE")?;
+    if msb < lsb || msb >= signal_width {
+        return Err(err("E_SV_LVALUE", "invalid part-select for destination width"));
     }
-    Ok(())
+    Ok((lsb, msb - lsb + 1))
 }
 
-fn lower_comb_stmts(
-    stmts: &[SvStmt],
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut CombState,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    let mut assigned = HashSet::new();
-    for stmt in stmts {
-        assigned.extend(lower_comb_stmt(
-            stmt,
-            symbols,
-            consts,
-            builder,
-            state,
-            enable.clone(),
-        )?);
-    }
-    Ok(assigned)
-}
-
-/// The width of a concat-lvalue part.
 fn lvalue_width(
     lv: &SvLvalue,
     symbols: &Symbols,
     consts: &HashMap<String, u128>,
 ) -> Result<Width, ErrorReport> {
+    let name = lvalue_base_name(lv);
+    let width = symbols.get(name).map(|s| s.ty.width)
+        .ok_or_else(|| err("E_SV_LVALUE", format!("unknown destination `{name}`")))?;
     Ok(match lv {
-        SvLvalue::Signal(name) | SvLvalue::Memory { name, .. } | SvLvalue::Memory2D { name, .. } => symbols
-            .get(name)
-            .map(|s| s.ty.width)
-            .ok_or_else(|| err("E_SV_CONCAT", format!("unknown signal `{name}` in concat lvalue")))?,
         SvLvalue::Bit { .. } => 1,
-        SvLvalue::Slice { msb, lsb, .. } => {
-            let m = const_eval(msb, consts)?;
-            let l = const_eval(lsb, consts)?;
-            if m < l {
-                return Err(err("E_SV_CONCAT", "concat-lvalue slice msb < lsb"));
-            }
-            (m - l + 1) as Width
-        }
+        SvLvalue::Slice { msb, lsb, .. } => lvalue_slice(msb, lsb, width, consts)?.1,
+        _ => width,
     })
-}
-
-/// Desugar `{p0, p1, …} = rhs` into per-part assignments, splitting the RHS
-/// MSB-first by each part's width (`p0` is the most-significant).
-fn desugar_concat_assign(
-    parts: &[SvLvalue],
-    nonblocking: bool,
-    rhs: &SvExpr,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-) -> Result<Vec<SvStmt>, ErrorReport> {
-    let widths: Vec<Width> = parts
-        .iter()
-        .map(|p| lvalue_width(p, symbols, consts))
-        .collect::<Result<_, _>>()?;
-    let total: Width = widths.iter().sum();
-    let mut out = Vec::with_capacity(parts.len());
-    let mut hi = total;
-    for (part, w) in parts.iter().zip(&widths) {
-        let lo = hi - w;
-        out.push(SvStmt::Assign {
-            dst: part.clone(),
-            nonblocking,
-            expr: SvExpr::Slice {
-                expr: Box::new(rhs.clone()),
-                msb: hi - 1,
-                lsb: lo,
-            },
-        });
-        hi = lo;
-    }
-    Ok(out)
-}
-
-fn lower_comb_stmt(
-    stmt: &SvStmt,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut CombState,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    match stmt {
-        SvStmt::Assign {
-            dst,
-            nonblocking: false,
-            expr,
-        } => {
-            let name = lower_comb_lvalue_assign(dst, expr, symbols, consts, state)?;
-            Ok(HashSet::from([name]))
-        }
-        SvStmt::Assign {
-            nonblocking: true, ..
-        } => Err(err(
-            "E_SV_ALWAYS_COMB_ASSIGN",
-            "always_comb only supports blocking assignments",
-        )),
-        SvStmt::ConcatAssign {
-            parts,
-            nonblocking,
-            expr,
-        } => {
-            let mut assigned = HashSet::new();
-            for s in &desugar_concat_assign(parts, *nonblocking, expr, symbols, consts)? {
-                assigned.extend(lower_comb_stmt(s, symbols, consts, builder, state, enable.clone())?);
-            }
-            Ok(assigned)
-        }
-        SvStmt::If {
-            cond,
-            then_stmts,
-            else_stmts,
-        } => lower_comb_if(
-            cond, then_stmts, else_stmts, symbols, consts, builder, state, enable,
-        ),
-        SvStmt::For {
-            var,
-            init,
-            cmp,
-            bound,
-            step,
-            body,
-        } => lower_comb_for(
-            var, init, *cmp, bound, step, body, symbols, consts, builder, state, enable,
-        ),
-        SvStmt::Case { kind, expr, items } => {
-            lower_comb_case(*kind, expr, items, symbols, consts, builder, state, enable)
-        }
-        SvStmt::Assert {
-            name,
-            cond,
-            message,
-        } => {
-            let cond = lower_expr(cond, symbols, consts)?;
-            if let Some(enable) = enable {
-                if let Some(message) = message {
-                    builder.assert_when_msg(name, enable, cond, message);
-                } else {
-                    builder.assert_when(name, enable, cond);
-                }
-            } else if let Some(message) = message {
-                builder.assert_msg(name, cond, message);
-            } else {
-                builder.assert(name, cond);
-            }
-            Ok(HashSet::new())
-        }
-        SvStmt::Cover { name, cond } => {
-            let cond = lower_expr(cond, symbols, consts)?;
-            if let Some(enable) = enable {
-                builder.cover_when(name, enable, cond);
-            } else {
-                builder.cover(name, cond);
-            }
-            Ok(HashSet::new())
-        }
-        SvStmt::Nop => Ok(HashSet::new()),
-    }
-}
-
-fn lower_comb_if(
-    cond: &SvExpr,
-    then_stmts: &[SvStmt],
-    else_stmts: &[SvStmt],
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut CombState,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    let cond = lower_cond(cond, symbols, consts)?;
-    let base = state.clone();
-    let then_enable = combine_enable(enable.clone(), cond.clone());
-    let else_enable = combine_enable(enable, not_expr(cond.clone()));
-
-    let mut then_state = base.clone();
-    let then_assigned = lower_comb_stmts(
-        then_stmts,
-        symbols,
-        consts,
-        builder,
-        &mut then_state,
-        Some(then_enable),
-    )?;
-    let mut else_state = base.clone();
-    let else_assigned = if else_stmts.is_empty() {
-        HashSet::new()
-    } else {
-        lower_comb_stmts(
-            else_stmts,
-            symbols,
-            consts,
-            builder,
-            &mut else_state,
-            Some(else_enable),
-        )?
-    };
-
-    let mut assigned = then_assigned;
-    assigned.extend(else_assigned);
-    for name in assigned.iter().cloned() {
-        let then_expr = then_state.expr_for(&name, symbols)?;
-        let else_expr = else_state.expr_for(&name, symbols)?;
-        state.set(name, mux(cond.clone(), then_expr, else_expr));
-    }
-    Ok(assigned)
-}
-
-fn lower_comb_for(
-    var: &str,
-    init: &SvExpr,
-    cmp: SvForCmp,
-    bound: &SvExpr,
-    step: &SvForStep,
-    body: &[SvStmt],
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut CombState,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    let mut assigned = HashSet::new();
-    for iter_consts in for_loop_iteration_consts(var, init, cmp, bound, step, consts)? {
-        assigned.extend(lower_comb_stmts(
-            body,
-            symbols,
-            &iter_consts,
-            builder,
-            state,
-            enable.clone(),
-        )?);
-    }
-    Ok(assigned)
-}
-
-fn lower_comb_lvalue_assign(
-    dst: &SvLvalue,
-    expr: &SvExpr,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    state: &mut CombState,
-) -> Result<String, ErrorReport> {
-    let name = signal_lvalue_name(dst, symbols)?;
-    let base = state.expr_for(&name, symbols)?;
-    let signal = symbols[&name].signal;
-    let next = lower_lvalue_assignment_expr(dst, expr, base, signal, symbols, consts)?;
-    state.set(name.clone(), next);
-    Ok(name)
 }
 
 fn lower_continuous_lvalue_assign(
@@ -2209,164 +1730,83 @@ fn lower_continuous_lvalue_assign_value(
     Ok(name)
 }
 
-fn lower_comb_case(
-    kind: SvCaseKind,
-    expr: &SvExpr,
+fn common_operand_type(lhs: BitType, rhs: BitType) -> BitType {
+    let width = lhs.width.max(rhs.width);
+    if lhs.is_signed() && rhs.is_signed() { sint(width) } else { uint(width) }
+}
+
+// A case comparison shares one context across the selector and every item.
+// Truncating each label to the selector can turn an out-of-range label into a hit.
+fn case_comparison_type(
+    selector: &SvExpr,
     items: &[SvCaseItem],
     symbols: &Symbols,
     consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut CombState,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    let selector = lower_expr(expr, symbols, consts)?;
-    let selector_width = sv_expr_width(expr, symbols, consts)?;
-    let base = state.clone();
-    let mut assigned = HashSet::new();
-    let mut any_match: Option<Expr> = None;
-    let mut all_matches: Option<Expr> = None;
-    for item in items.iter().filter(|item| !item.is_default) {
-        let match_expr = case_match_expr(
-            kind,
-            &selector,
-            selector_width,
-            &item.labels,
-            symbols,
-            consts,
-        )?;
-        all_matches = Some(match all_matches {
-            Some(current) => current | match_expr,
-            None => match_expr,
-        });
-    }
-    let mut branches = Vec::new();
-    let mut default_state = None;
-    let mut default_assigned = HashSet::new();
-
+) -> Result<BitType, ErrorReport> {
+    let mut ty = sv_expr_type(selector, symbols, consts)?;
     for item in items {
-        let mut branch_state = base.clone();
-        if item.is_default {
-            if default_state.is_some() {
-                return Err(err(
-                    "E_SV_CASE",
-                    "case statement has multiple default items",
-                ));
-            }
-            let default_enable = case_default_enable(enable.clone(), all_matches.clone());
-            default_assigned = lower_comb_stmts(
-                &item.stmts,
-                symbols,
-                consts,
-                builder,
-                &mut branch_state,
-                default_enable,
-            )?;
-            assigned.extend(default_assigned.iter().cloned());
-            default_state = Some(branch_state);
-            continue;
+        for label in &item.labels {
+            let other = match label {
+                SvCaseLabel::Expr(expr) => sv_expr_type(expr, symbols, consts)?,
+                SvCaseLabel::Wildcard { width, .. } => uint(*width),
+            };
+            ty = common_operand_type(ty, other);
         }
-
-        let match_expr = case_match_expr(
-            kind,
-            &selector,
-            selector_width,
-            &item.labels,
-            symbols,
-            consts,
-        )?;
-        any_match = Some(match any_match {
-            Some(current) => current | match_expr.clone(),
-            None => match_expr.clone(),
-        });
-        let branch_enable = combine_enable(enable.clone(), match_expr.clone());
-        let branch_assigned = lower_comb_stmts(
-            &item.stmts,
-            symbols,
-            consts,
-            builder,
-            &mut branch_state,
-            Some(branch_enable),
-        )?;
-        assigned.extend(branch_assigned.iter().cloned());
-        branches.push((match_expr, branch_state));
     }
-
-    assigned.extend(default_assigned);
-    // A comb `case` with no default and incomplete coverage falls through to the
-    // signal's prior value — an inferred latch. For a signal first written in this
-    // block that prior value is the signal itself, i.e. a false self-loop (the
-    // fall-through is unreachable in practice, e.g. picorv32's `full_case` mem
-    // decode where mem_wordsize is never 3). Seed such signals with the last
-    // branch; signals with a real prior comb value keep it.
-    let no_default = default_state.is_none() && !branches.is_empty();
-    for name in assigned.iter().cloned() {
-        let self_ref = no_default && !base.values.contains_key(&name);
-        let (mut expr, fold) = if let Some(default_state) = &default_state {
-            (default_state.expr_for(&name, symbols)?, &branches[..])
-        } else if self_ref {
-            let (_, last_state) = branches.last().unwrap();
-            (
-                last_state.expr_for(&name, symbols)?,
-                &branches[..branches.len() - 1],
-            )
-        } else {
-            (base.expr_for(&name, symbols)?, &branches[..])
-        };
-        for (match_expr, branch_state) in fold.iter().rev() {
-            expr = mux(
-                match_expr.clone(),
-                branch_state.expr_for(&name, symbols)?,
-                expr,
-            );
-        }
-        state.set(name, expr);
-    }
-    Ok(assigned)
+    Ok(ty)
 }
 
-/// True when a plain `case` (no default) provably covers every value of its
-/// selector: all labels are constants and the distinct count equals 2^width.
-/// Conservatively false for casez/casex (wildcards), unknown width, or any
-/// non-constant label.
+/// Check the selector's actual domain, including widening by unsized labels.
+/// Only self-determined operands have a narrower domain than the comparison.
+/// For example, widening an addition can produce an extra carry bit.
 fn case_is_exhaustive(
-    kind: SvCaseKind,
+    selector: &SvExpr,
     items: &[SvCaseItem],
-    selector_width: Option<Width>,
+    comparison: BitType,
+    symbols: &Symbols,
     consts: &HashMap<String, u128>,
-) -> bool {
-    if kind != SvCaseKind::Normal {
-        return false;
-    }
-    let Some(width) = selector_width else {
-        return false;
-    };
-    if width == 0 || width > 16 {
-        return false;
-    }
-    let mut values = HashSet::new();
-    for item in items {
-        if item.is_default {
-            return true;
+) -> Result<bool, ErrorReport> {
+    let width = match selector {
+        SvExpr::Ident(_) | SvExpr::Index { .. } | SvExpr::Slice { .. }
+        | SvExpr::MemRead { .. } | SvExpr::Bracket { .. } | SvExpr::Concat(_)
+        | SvExpr::Repeat { .. } | SvExpr::Cast { .. } | SvExpr::Resize { .. } => {
+            sv_expr_type(selector, symbols, consts)?.width
         }
-        for label in &item.labels {
-            match label {
-                SvCaseLabel::Expr(e) => match const_eval(e, consts) {
-                    Ok(v) => {
-                        values.insert(v & value_mask(width));
-                    }
-                    Err(_) => return false,
-                },
-                SvCaseLabel::Wildcard { .. } => return false,
+        _ => comparison.width,
+    };
+    let mut exact = HashSet::new();
+    let mut patterns = Vec::new();
+    for label in items.iter().flat_map(|item| &item.labels) {
+        match label {
+            SvCaseLabel::Expr(e) => {
+                if let Ok(value) = const_eval_sized(e, comparison, consts) {
+                    exact.insert(value & value_mask(comparison.width));
+                }
+            }
+            SvCaseLabel::Wildcard { value, mask, width: label_width } => {
+                let mask = (*mask | !value_mask(*label_width)) & value_mask(comparison.width);
+                if mask == 0 {
+                    return Ok(true);
+                }
+                patterns.push((*value & mask, mask));
             }
         }
     }
-    values.len() as u128 == (1u128 << width)
+    // Keep compile-time coverage checks bounded for large decoders.
+    if width == 0 || width > 16 || (patterns.is_empty() && exact.len() < 1usize << width) {
+        return Ok(false);
+    }
+    let raw = BitType::new(width, comparison.signedness);
+    Ok((0..1u128 << width).all(|value| {
+        let bits = coerce_const_to_type(value, raw, comparison) as u128 & value_mask(comparison.width);
+        exact.contains(&bits) || patterns.iter().any(|&(v, mask)| bits & mask == v)
+    }))
 }
 
 fn case_match_expr(
     kind: SvCaseKind,
     selector: &Expr,
-    selector_width: Option<Width>,
+    comparison: BitType,
     labels: &[SvCaseLabel],
     symbols: &Symbols,
     consts: &HashMap<String, u128>,
@@ -2376,7 +1816,7 @@ fn case_match_expr(
     }
     let mut expr = None;
     for label in labels {
-        let item = lower_case_match(kind, selector, selector_width, label, symbols, consts)?;
+        let item = lower_case_match(kind, selector, comparison, label, symbols, consts)?;
         expr = Some(match expr {
             Some(current) => current | item,
             None => item,
@@ -2388,14 +1828,14 @@ fn case_match_expr(
 fn lower_case_match(
     kind: SvCaseKind,
     selector: &Expr,
-    selector_width: Option<Width>,
+    comparison: BitType,
     label: &SvCaseLabel,
     symbols: &Symbols,
     consts: &HashMap<String, u128>,
 ) -> Result<Expr, ErrorReport> {
     match label {
         SvCaseLabel::Expr(label) => {
-            let label_expr = lower_case_label(label, selector_width, symbols, consts)?;
+            let label_expr = lower_sized_expr(label, comparison, symbols, consts)?;
             Ok(selector.clone().eq_expr(label_expr))
         }
         SvCaseLabel::Wildcard { value, mask, width } => {
@@ -2405,9 +1845,10 @@ fn lower_case_match(
                     "wildcard case label is only supported in casez/casex",
                 ));
             }
-            let label_width = selector_width.unwrap_or(*width);
+            let label_width = comparison.width;
             let value = resize_u128_to_width(*value, *width, label_width);
-            let mask = resize_u128_to_width(*mask, *width, label_width);
+            // Bits added by zero extension must match zero, not a wildcard.
+            let mask = (*mask | !value_mask(*width)) & value_mask(label_width);
             let mask_expr = lit_u(mask, label_width);
             Ok((selector.clone() & mask_expr.clone()).eq_expr(lit_u(value & mask, label_width)))
         }
@@ -2421,28 +1862,6 @@ pub(crate) fn resize_u128_to_width(value: u128, from_width: Width, to_width: Wid
         value & ((1u128 << to_width) - 1)
     } else {
         value & ((1u128 << from_width) - 1)
-    }
-}
-
-fn lower_case_label(
-    label: &SvExpr,
-    selector_width: Option<Width>,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-) -> Result<Expr, ErrorReport> {
-    let label_expr = lower_expr(label, symbols, consts)?;
-    let Some(selector_width) = selector_width else {
-        return Ok(label_expr);
-    };
-    let Some(label_width) = sv_expr_width(label, symbols, consts)? else {
-        return Ok(label_expr);
-    };
-    if label_width == selector_width {
-        Ok(label_expr)
-    } else if label_width > selector_width {
-        Ok(label_expr.slice(0, selector_width))
-    } else {
-        Ok(concat([lit_u(0, selector_width - label_width), label_expr]))
     }
 }
 
@@ -2477,710 +1896,6 @@ fn lvalue_base_name(lv: &SvLvalue) -> &str {
     }
 }
 
-/// Replace forwarded identifiers (blocking-assigned-so-far) with their values.
-fn subst_forward(expr: &SvExpr, fwd: &HashMap<String, SvExpr>) -> SvExpr {
-    match expr {
-        SvExpr::Ident(name) => fwd
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| SvExpr::Ident(name.clone())),
-        SvExpr::Lit { .. } => expr.clone(),
-        SvExpr::Unary { op, expr } => SvExpr::Unary {
-            op: *op,
-            expr: Box::new(subst_forward(expr, fwd)),
-        },
-        SvExpr::Binary { op, lhs, rhs } => SvExpr::Binary {
-            op: *op,
-            lhs: Box::new(subst_forward(lhs, fwd)),
-            rhs: Box::new(subst_forward(rhs, fwd)),
-        },
-        SvExpr::Ternary { cond, then_expr, else_expr } => SvExpr::Ternary {
-            cond: Box::new(subst_forward(cond, fwd)),
-            then_expr: Box::new(subst_forward(then_expr, fwd)),
-            else_expr: Box::new(subst_forward(else_expr, fwd)),
-        },
-        SvExpr::Concat(parts) => {
-            SvExpr::Concat(parts.iter().map(|p| subst_forward(p, fwd)).collect())
-        }
-        SvExpr::Repeat { count, expr } => SvExpr::Repeat {
-            count: *count,
-            expr: Box::new(subst_forward(expr, fwd)),
-        },
-        SvExpr::Cast { signed, expr } => SvExpr::Cast {
-            signed: *signed,
-            expr: Box::new(subst_forward(expr, fwd)),
-        },
-        SvExpr::Index { expr, index } => SvExpr::Index {
-            expr: Box::new(subst_forward(expr, fwd)),
-            index: *index,
-        },
-        SvExpr::Slice { expr, msb, lsb } => SvExpr::Slice {
-            expr: Box::new(subst_forward(expr, fwd)),
-            msb: *msb,
-            lsb: *lsb,
-        },
-        // memory names aren't forwarded (they are written via mem_write)
-        SvExpr::MemRead { name, addr } => SvExpr::MemRead {
-            name: name.clone(),
-            addr: Box::new(subst_forward(addr, fwd)),
-        },
-        SvExpr::Bracket { expr, index } => SvExpr::Bracket {
-            expr: Box::new(subst_forward(expr, fwd)),
-            index: Box::new(subst_forward(index, fwd)),
-        },
-        SvExpr::Call { name, args } => SvExpr::Call {
-            name: name.clone(),
-            args: args.iter().map(|a| subst_forward(a, fwd)).collect(),
-        },
-    }
-}
-
-/// Eliminate blocking assignments in a clocked block by forward-substituting
-/// their values into later reads (so the block lowers as if all-nonblocking).
-/// `if` merges forward values with a `Ternary`; `case`/`for` are conservative
-/// (their blocking-assigned names stop forwarding past the construct).
-/// Build the match condition for a (non-default, non-wildcard) case branch:
-/// `(sel == label0) || (sel == label1) || ...`. Returns None if any label is a
-/// wildcard (casez/casex), which this path does not merge.
-fn case_branch_cond(sel: &SvExpr, labels: &[SvCaseLabel]) -> Option<SvExpr> {
-    let mut cond: Option<SvExpr> = None;
-    for label in labels {
-        let SvCaseLabel::Expr(e) = label else {
-            return None;
-        };
-        let eq = SvExpr::Binary {
-            op: SvBinaryOp::Eq,
-            lhs: Box::new(sel.clone()),
-            rhs: Box::new(e.clone()),
-        };
-        cond = Some(match cond {
-            Some(c) => SvExpr::Binary {
-                op: SvBinaryOp::LogOr,
-                lhs: Box::new(c),
-                rhs: Box::new(eq),
-            },
-            None => eq,
-        });
-    }
-    cond
-}
-
-fn eliminate_blocking(stmts: &[SvStmt], fwd: &mut HashMap<String, SvExpr>) -> Vec<SvStmt> {
-    stmts.iter().map(|s| eliminate_blocking_stmt(s, fwd)).collect()
-}
-
-fn eliminate_blocking_stmt(stmt: &SvStmt, fwd: &mut HashMap<String, SvExpr>) -> SvStmt {
-    match stmt {
-        SvStmt::Assign { dst, nonblocking, expr } => {
-            let rhs = subst_forward(expr, fwd);
-            if !*nonblocking {
-                match dst {
-                    SvLvalue::Signal(name) => {
-                        fwd.insert(name.clone(), rhs.clone());
-                    }
-                    other => {
-                        // partial blocking write: stop forwarding the whole signal
-                        fwd.remove(lvalue_base_name(other));
-                    }
-                }
-            }
-            SvStmt::Assign { dst: dst.clone(), nonblocking: true, expr: rhs }
-        }
-        SvStmt::ConcatAssign { parts, nonblocking, expr } => {
-            let rhs = subst_forward(expr, fwd);
-            if !*nonblocking {
-                for p in parts {
-                    fwd.remove(lvalue_base_name(p));
-                }
-            }
-            SvStmt::ConcatAssign { parts: parts.clone(), nonblocking: true, expr: rhs }
-        }
-        SvStmt::If { cond, then_stmts, else_stmts } => {
-            let cond_s = subst_forward(cond, fwd);
-            // `if (x)` means `x != 0`; the forward-merge mux needs a 1-bit select.
-            let mux_cond = SvExpr::Unary {
-                op: SvUnaryOp::RedOr,
-                expr: Box::new(cond_s.clone()),
-            };
-            let mut tf = fwd.clone();
-            let then_s = eliminate_blocking(then_stmts, &mut tf);
-            let mut ef = fwd.clone();
-            let else_s = eliminate_blocking(else_stmts, &mut ef);
-            let mut keys: Vec<String> = Vec::new();
-            for k in tf.keys().chain(ef.keys()) {
-                if !keys.contains(k) {
-                    keys.push(k.clone());
-                }
-            }
-            for k in keys {
-                let pre = fwd
-                    .get(&k)
-                    .cloned()
-                    .unwrap_or_else(|| SvExpr::Ident(k.clone()));
-                let tv = tf.get(&k).cloned().unwrap_or_else(|| pre.clone());
-                let ev = ef.get(&k).cloned().unwrap_or_else(|| pre.clone());
-                let merged = if tv == ev {
-                    tv
-                } else {
-                    SvExpr::Ternary {
-                        cond: Box::new(mux_cond.clone()),
-                        then_expr: Box::new(tv),
-                        else_expr: Box::new(ev),
-                    }
-                };
-                fwd.insert(k, merged);
-            }
-            SvStmt::If { cond: cond_s, then_stmts: then_s, else_stmts: else_s }
-        }
-        SvStmt::Case { kind, expr, items } => {
-            let sel_s = subst_forward(expr, fwd);
-            // Process each branch under a cloned forward map, remembering the
-            // per-branch result and its match condition so blocking writes can
-            // be merged across branches (priority mux), just like `if`. Falls
-            // back to the conservative drop for casez/casex or wildcard labels
-            // (a masked compare we don't synthesize here).
-            let mergeable = *kind == SvCaseKind::Normal
-                && items.iter().all(|item| {
-                    item.is_default
-                        || item
-                            .labels
-                            .iter()
-                            .all(|l| matches!(l, SvCaseLabel::Expr(_)))
-                });
-            let mut new_items = Vec::with_capacity(items.len());
-            let mut branches: Vec<(Option<SvExpr>, HashMap<String, SvExpr>)> = Vec::new();
-            let mut assigned = HashSet::new();
-            for item in items {
-                let mut bf = fwd.clone();
-                let stmts_s = eliminate_blocking(&item.stmts, &mut bf);
-                collect_stmt_signal_targets(&item.stmts, &mut assigned);
-                let cond = if item.is_default {
-                    None
-                } else {
-                    case_branch_cond(&sel_s, &item.labels)
-                };
-                branches.push((cond, bf));
-                new_items.push(SvCaseItem {
-                    labels: item.labels.clone(),
-                    stmts: stmts_s,
-                    is_default: item.is_default,
-                });
-            }
-            if mergeable {
-                let default_fwd = branches
-                    .iter()
-                    .find(|(cond, _)| cond.is_none())
-                    .map(|(_, f)| f.clone());
-                for name in assigned {
-                    let pre = fwd
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or_else(|| SvExpr::Ident(name.clone()));
-                    // Seed with the default branch's value (or the pre-case value
-                    // when there is no default), then fold non-default branches in
-                    // reverse so earlier branches take priority.
-                    let mut merged = default_fwd
-                        .as_ref()
-                        .and_then(|f| f.get(&name).cloned())
-                        .unwrap_or_else(|| pre.clone());
-                    for (cond, bf) in branches.iter().rev() {
-                        let Some(cond) = cond else { continue };
-                        let bv = bf.get(&name).cloned().unwrap_or_else(|| pre.clone());
-                        if bv != merged {
-                            merged = SvExpr::Ternary {
-                                cond: Box::new(cond.clone()),
-                                then_expr: Box::new(bv),
-                                else_expr: Box::new(merged),
-                            };
-                        }
-                    }
-                    fwd.insert(name, merged);
-                }
-            } else {
-                for name in assigned {
-                    fwd.remove(&name);
-                }
-            }
-            SvStmt::Case { kind: *kind, expr: sel_s, items: new_items }
-        }
-        SvStmt::For { var, init, cmp, bound, step, body } => {
-            let init_s = subst_forward(init, fwd);
-            let bound_s = subst_forward(bound, fwd);
-            let mut bf = fwd.clone();
-            let body_s = eliminate_blocking(body, &mut bf);
-            let mut assigned = HashSet::new();
-            collect_stmt_signal_targets(body, &mut assigned);
-            for name in assigned {
-                fwd.remove(&name);
-            }
-            SvStmt::For {
-                var: var.clone(),
-                init: init_s,
-                cmp: *cmp,
-                bound: bound_s,
-                step: step.clone(),
-                body: body_s,
-            }
-        }
-        SvStmt::Nop => SvStmt::Nop,
-        SvStmt::Assert { name, cond, message } => SvStmt::Assert {
-            name: name.clone(),
-            cond: subst_forward(cond, fwd),
-            message: message.clone(),
-        },
-        SvStmt::Cover { name, cond } => SvStmt::Cover {
-            name: name.clone(),
-            cond: subst_forward(cond, fwd),
-        },
-    }
-}
-
-fn lower_always_ff(
-    always: &SvAlwaysFf,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    ff_targets: &HashSet<String>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-) -> Result<(), ErrorReport> {
-    let clock = symbols
-        .get(&always.clock)
-        .ok_or_else(|| err("E_SV_CLOCK", format!("unknown clock `{}`", always.clock)))?
-        .signal;
-    let mut state = FfState::default();
-    let body = eliminate_blocking(&always.body, &mut HashMap::new());
-    for stmt in &body {
-        lower_ff_stmt(
-            stmt,
-            clock,
-            symbols,
-            consts,
-            builder,
-            &mut state,
-            always.async_reset.as_ref(),
-            None,
-        )?;
-    }
-    for name in &state.order {
-        let reg = symbols
-            .get(name)
-            .filter(|symbol| !symbol.is_memory)
-            .ok_or_else(|| err("E_SV_LVALUE", format!("unknown signal `{name}`")))?
-            .signal;
-        let expr = state
-            .values
-            .get(name)
-            .cloned()
-            .ok_or_else(|| err("E_SV_ALWAYS_FF", format!("missing next value for `{name}`")))?;
-        if ff_targets.contains(name) {
-            builder.clock(reg, clock);
-            builder.next(reg, coerce_expr_to_signal_type(expr, reg, symbols)?);
-        } else {
-            // A blocking temp (write-before-read `reg` variable) is combinational:
-            // drive it with its final blocking value (usually dead after the reads
-            // it fed were forward-substituted, but kept for observability).
-            builder.assign(reg, coerce_expr_to_signal_type(expr, reg, symbols)?);
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Default)]
-struct FfState {
-    values: HashMap<String, Expr>,
-    order: Vec<String>,
-}
-
-impl FfState {
-    fn set(&mut self, name: String, expr: Expr) {
-        if !self.values.contains_key(&name) {
-            self.order.push(name.clone());
-        }
-        self.values.insert(name, expr);
-    }
-
-    fn expr_for(
-        &self,
-        name: &str,
-        symbols: &Symbols,
-    ) -> Result<Expr, ErrorReport> {
-        if let Some(expr) = self.values.get(name) {
-            return Ok(expr.clone());
-        }
-        let signal = symbols
-            .get(name)
-            .filter(|symbol| !symbol.is_memory)
-            .ok_or_else(|| err("E_SV_LVALUE", format!("unknown signal `{name}`")))?
-            .signal;
-        Ok(signal.value())
-    }
-}
-
-fn lower_ff_stmts(
-    stmts: &[SvStmt],
-    clock: Signal,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut FfState,
-    async_edge: Option<&SvResetEdge>,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    let mut assigned = HashSet::new();
-    for stmt in stmts {
-        assigned.extend(lower_ff_stmt(
-            stmt,
-            clock,
-            symbols,
-            consts,
-            builder,
-            state,
-            async_edge,
-            enable.clone(),
-        )?);
-    }
-    Ok(assigned)
-}
-
-fn lower_ff_stmt(
-    stmt: &SvStmt,
-    clock: Signal,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut FfState,
-    async_edge: Option<&SvResetEdge>,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    match stmt {
-        SvStmt::ConcatAssign {
-            parts,
-            nonblocking,
-            expr,
-        } => {
-            let mut assigned = HashSet::new();
-            for s in &desugar_concat_assign(parts, *nonblocking, expr, symbols, consts)? {
-                assigned.extend(lower_ff_stmt(
-                    s,
-                    clock,
-                    symbols,
-                    consts,
-                    builder,
-                    state,
-                    async_edge,
-                    enable.clone(),
-                )?);
-            }
-            Ok(assigned)
-        }
-        SvStmt::Assign {
-            dst,
-            nonblocking: true,
-            expr,
-        } if lvalue_is_memory(dst, symbols) => {
-            let Some(enable) = enable else {
-                return Err(err(
-                    "E_SV_MEMORY",
-                    "memory writes in always_ff require an enclosing enable if/case",
-                ));
-            };
-            let (name, addr) = memory_lvalue_parts(dst, symbols)?;
-            let sym = symbols
-                .get(name)
-                .filter(|symbol| symbol.is_memory)
-                .ok_or_else(|| err("E_SV_MEMORY", format!("unknown memory `{name}`")))?;
-            let (msig, aw) = (sym.signal, sym.mem_addr_width);
-            builder.mem_write(
-                msig,
-                clock,
-                enable,
-                lower_mem_index(&addr, aw, symbols, consts)?,
-                lower_expr(expr, symbols, consts)?,
-            );
-            Ok(HashSet::new())
-        }
-        SvStmt::Assign {
-            dst,
-            nonblocking: true,
-            expr,
-        } => {
-            let name = lower_ff_lvalue_assign(dst, expr, symbols, consts, state)?;
-            Ok(HashSet::from([name]))
-        }
-        SvStmt::Assign {
-            nonblocking: false, ..
-        } => Err(err(
-            "E_SV_ALWAYS_FF_ASSIGN",
-            "always_ff only supports nonblocking assignments",
-        )),
-        SvStmt::If {
-            cond,
-            then_stmts,
-            else_stmts,
-        } => lower_ff_if(
-            cond, then_stmts, else_stmts, clock, symbols, consts, builder, state, async_edge,
-            enable,
-        ),
-        SvStmt::For {
-            var,
-            init,
-            cmp,
-            bound,
-            step,
-            body,
-        } => lower_ff_for(
-            var, init, *cmp, bound, step, body, clock, symbols, consts, builder, state, async_edge,
-            enable,
-        ),
-        SvStmt::Case { kind, expr, items } => lower_ff_case(
-            *kind, expr, items, clock, symbols, consts, builder, state, enable,
-        ),
-        SvStmt::Assert {
-            name,
-            cond,
-            message,
-        } => {
-            let cond = lower_expr(cond, symbols, consts)?;
-            let cond = if let Some(enable) = enable {
-                not_expr(enable) | cond
-            } else {
-                cond
-            };
-            if let Some(message) = message {
-                builder.assert_clocked_msg(name, clock, cond, message);
-            } else {
-                builder.assert_clocked(name, clock, cond);
-            }
-            Ok(HashSet::new())
-        }
-        SvStmt::Cover { name, cond } => {
-            let cond = lower_expr(cond, symbols, consts)?;
-            let cond = if let Some(enable) = enable {
-                enable & cond
-            } else {
-                cond
-            };
-            builder.cover_clocked(name, clock, cond);
-            Ok(HashSet::new())
-        }
-        SvStmt::Nop => Ok(HashSet::new()),
-    }
-}
-
-fn lower_ff_for(
-    var: &str,
-    init: &SvExpr,
-    cmp: SvForCmp,
-    bound: &SvExpr,
-    step: &SvForStep,
-    body: &[SvStmt],
-    clock: Signal,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut FfState,
-    async_edge: Option<&SvResetEdge>,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    let mut assigned = HashSet::new();
-    for iter_consts in for_loop_iteration_consts(var, init, cmp, bound, step, consts)? {
-        assigned.extend(lower_ff_stmts(
-            body,
-            clock,
-            symbols,
-            &iter_consts,
-            builder,
-            state,
-            async_edge,
-            enable.clone(),
-        )?);
-    }
-    Ok(assigned)
-}
-
-fn lower_ff_lvalue_assign(
-    dst: &SvLvalue,
-    expr: &SvExpr,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    state: &mut FfState,
-) -> Result<String, ErrorReport> {
-    let name = signal_lvalue_name(dst, symbols)?;
-    let base = state.expr_for(&name, symbols)?;
-    let signal = symbols[&name].signal;
-    let next = lower_lvalue_assignment_expr(dst, expr, base, signal, symbols, consts)?;
-    state.set(name.clone(), next);
-    Ok(name)
-}
-
-fn lower_ff_if(
-    cond: &SvExpr,
-    then_stmts: &[SvStmt],
-    else_stmts: &[SvStmt],
-    clock: Signal,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut FfState,
-    async_edge: Option<&SvResetEdge>,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    if enable.is_none() && (async_edge.is_some() || !else_stmts.is_empty()) {
-        if let Some((reset_name, active_low)) = reset_condition(cond) {
-            let Some(reset_assignments) = reset_branch_const_assignments(then_stmts, consts)?
-            else {
-                return lower_ff_if_non_reset(
-                    cond, then_stmts, else_stmts, clock, symbols, consts, builder, state, enable,
-                );
-            };
-            if let Some(edge) = async_edge {
-                if edge.signal != reset_name || edge.active_low != active_low {
-                    return Err(err(
-                        "E_SV_RESET_EDGE",
-                        "async reset edge and if reset condition disagree",
-                    ));
-                }
-            }
-            let mut reset_values = HashMap::<String, i128>::new();
-            let mut reset_order = Vec::<String>::new();
-            for assignment in reset_assignments {
-                let name = signal_lvalue_name(assignment.dst, symbols)?;
-                if !reset_values.contains_key(&name) {
-                    reset_order.push(name.clone());
-                }
-                let current = reset_values.get(&name).copied().unwrap_or(0);
-                let value = const_lvalue_assignment_value(
-                    assignment.dst,
-                    assignment.expr,
-                    current,
-                    symbols,
-                    &assignment.consts,
-                )?;
-                reset_values.insert(name, value);
-            }
-            for name in reset_order {
-                let reg = symbols
-                    .get(&name)
-                    .filter(|symbol| !symbol.is_memory)
-                    .ok_or_else(|| err("E_SV_RESET", format!("unknown reset target `{name}`")))?
-                    .signal;
-                let reset = symbols
-                    .get(&reset_name)
-                    .ok_or_else(|| err("E_SV_RESET", format!("unknown reset `{reset_name}`")))?
-                    .signal;
-                let reset_value = reset_values.get(&name).copied().ok_or_else(|| {
-                    err("E_SV_RESET", format!("missing reset value for `{name}`"))
-                })?;
-                builder.clock(reg, clock);
-                if async_edge.is_some() {
-                    if active_low {
-                        builder.async_reset_low(reg, reset, reset_value);
-                    } else {
-                        builder.async_reset(reg, reset, reset_value);
-                    }
-                } else if active_low {
-                    builder.reset_low(reg, reset, reset_value);
-                } else {
-                    builder.reset(reg, reset, reset_value);
-                }
-            }
-            for stmt in else_stmts {
-                lower_ff_stmt(stmt, clock, symbols, consts, builder, state, None, None)?;
-            }
-            return Ok(HashSet::new());
-        }
-    }
-
-    lower_ff_if_non_reset(
-        cond, then_stmts, else_stmts, clock, symbols, consts, builder, state, enable,
-    )
-}
-
-fn lower_ff_if_non_reset(
-    cond: &SvExpr,
-    then_stmts: &[SvStmt],
-    else_stmts: &[SvStmt],
-    clock: Signal,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut FfState,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    if else_stmts.is_empty() {
-        if then_stmts.len() == 1 {
-            match &then_stmts[0] {
-                SvStmt::Assert {
-                    name,
-                    cond: assertion_cond,
-                    message,
-                } => {
-                    let guard = combine_enable(enable.clone(), lower_cond(cond, symbols, consts)?);
-                    let gated = not_expr(guard) | lower_expr(assertion_cond, symbols, consts)?;
-                    if let Some(message) = message {
-                        builder.assert_clocked_msg(name, clock, gated, message);
-                    } else {
-                        builder.assert_clocked(name, clock, gated);
-                    }
-                    return Ok(HashSet::new());
-                }
-                SvStmt::Cover {
-                    name,
-                    cond: cover_cond,
-                } => {
-                    let guard = combine_enable(enable.clone(), lower_cond(cond, symbols, consts)?);
-                    let gated = guard & lower_expr(cover_cond, symbols, consts)?;
-                    builder.cover_clocked(name, clock, gated);
-                    return Ok(HashSet::new());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let cond = lower_cond(cond, symbols, consts)?;
-    let base = state.clone();
-    let mut then_state = base.clone();
-    let then_assigned = lower_ff_stmts(
-        then_stmts,
-        clock,
-        symbols,
-        consts,
-        builder,
-        &mut then_state,
-        None,
-        Some(combine_enable(enable.clone(), cond.clone())),
-    )?;
-    let mut else_state = base.clone();
-    let else_assigned = if else_stmts.is_empty() {
-        HashSet::new()
-    } else {
-        lower_ff_stmts(
-            else_stmts,
-            clock,
-            symbols,
-            consts,
-            builder,
-            &mut else_state,
-            None,
-            Some(combine_enable(enable, not_expr(cond.clone()))),
-        )?
-    };
-
-    let mut assigned = then_assigned;
-    assigned.extend(else_assigned);
-    for name in assigned.iter().cloned() {
-        state.set(
-            name.clone(),
-            mux(
-                cond.clone(),
-                then_state.expr_for(&name, symbols)?,
-                else_state.expr_for(&name, symbols)?,
-            ),
-        );
-    }
-    Ok(assigned)
-}
-
 struct ResetAssignment<'a> {
     dst: &'a SvLvalue,
     expr: &'a SvExpr,
@@ -3211,9 +1926,9 @@ fn collect_reset_branch_const_assignments<'a>(
         match stmt {
             SvStmt::Assign {
                 dst,
-                nonblocking: true,
                 expr,
-            } if reset_lvalue_candidate(dst) && const_value(expr, consts).is_ok() => assignments
+                ..
+            } if reset_lvalue_candidate(dst) && const_eval(expr, consts).is_ok() => assignments
                 .push(ResetAssignment {
                     dst,
                     expr,
@@ -3247,120 +1962,6 @@ fn reset_lvalue_candidate(dst: &SvLvalue) -> bool {
     )
 }
 
-fn lower_ff_case(
-    kind: SvCaseKind,
-    expr: &SvExpr,
-    items: &[SvCaseItem],
-    clock: Signal,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-    builder: &mut rrtl_core::ModuleBuilder<'_>,
-    state: &mut FfState,
-    enable: Option<Expr>,
-) -> Result<HashSet<String>, ErrorReport> {
-    let selector = lower_expr(expr, symbols, consts)?;
-    let selector_width = sv_expr_width(expr, symbols, consts)?;
-    let base = state.clone();
-    let mut assigned = HashSet::new();
-    let mut all_matches: Option<Expr> = None;
-    for item in items.iter().filter(|item| !item.is_default) {
-        let match_expr = case_match_expr(
-            kind,
-            &selector,
-            selector_width,
-            &item.labels,
-            symbols,
-            consts,
-        )?;
-        all_matches = Some(match all_matches {
-            Some(current) => current | match_expr,
-            None => match_expr,
-        });
-    }
-    let mut branches = Vec::new();
-    let mut default_state = None;
-    let mut default_assigned = HashSet::new();
-
-    for item in items {
-        let mut branch_state = base.clone();
-        if item.is_default {
-            if default_state.is_some() {
-                return Err(err(
-                    "E_SV_CASE",
-                    "case statement has multiple default items",
-                ));
-            }
-            default_assigned = lower_ff_stmts(
-                &item.stmts,
-                clock,
-                symbols,
-                consts,
-                builder,
-                &mut branch_state,
-                None,
-                case_default_enable(enable.clone(), all_matches.clone()),
-            )?;
-            assigned.extend(default_assigned.iter().cloned());
-            default_state = Some(branch_state);
-            continue;
-        }
-
-        let match_expr = case_match_expr(
-            kind,
-            &selector,
-            selector_width,
-            &item.labels,
-            symbols,
-            consts,
-        )?;
-        let branch_enable = Some(combine_enable(enable.clone(), match_expr.clone()));
-        let branch_assigned = lower_ff_stmts(
-            &item.stmts,
-            clock,
-            symbols,
-            consts,
-            builder,
-            &mut branch_state,
-            None,
-            branch_enable,
-        )?;
-        assigned.extend(branch_assigned.iter().cloned());
-        branches.push((match_expr, branch_state));
-    }
-
-    assigned.extend(default_assigned);
-    // A plain `case` whose constant labels cover every value of the selector
-    // (Verilog `full_case`) can never fall through, so seeding the mux chain
-    // with the prior value is unreachable. For a comb signal first written here
-    // that prior value is the signal itself — a false self-loop. Seed with the
-    // last branch instead; when exhaustive the seed is never selected anyway.
-    let exhaustive = default_state.is_none()
-        && !branches.is_empty()
-        && case_is_exhaustive(kind, items, selector_width, consts);
-    for name in assigned.iter().cloned() {
-        let (mut expr, fold) = if let Some(default_state) = &default_state {
-            (default_state.expr_for(&name, symbols)?, &branches[..])
-        } else if exhaustive {
-            let (_, last_state) = branches.last().unwrap();
-            (
-                last_state.expr_for(&name, symbols)?,
-                &branches[..branches.len() - 1],
-            )
-        } else {
-            (base.expr_for(&name, symbols)?, &branches[..])
-        };
-        for (match_expr, branch_state) in fold.iter().rev() {
-            expr = mux(
-                match_expr.clone(),
-                branch_state.expr_for(&name, symbols)?,
-                expr,
-            );
-        }
-        state.set(name, expr);
-    }
-    Ok(assigned)
-}
-
 fn mask_all_ones(width: Width) -> u128 {
     if width >= 128 {
         u128::MAX
@@ -3377,7 +1978,7 @@ fn lower_cond(
     consts: &HashMap<String, u128>,
 ) -> Result<Expr, ErrorReport> {
     let w = sv_expr_width(cond, symbols, consts)?.unwrap_or(1);
-    let e = lower_expr(cond, symbols, consts)?;
+    let e = lower_unsigned_bits(cond, symbols, consts)?;
     Ok(if w <= 1 {
         e
     } else {
@@ -3440,14 +2041,15 @@ fn shift_const(a: Expr, width: Width, amount: u128, left: bool, arith: bool) -> 
         if k == 0 {
             return a;
         }
-        Expr::Sext {
+        // Barrel-shifter stages operate on unsigned bit patterns.
+        as_uint(Expr::Sext {
             expr: Box::new(Expr::Slice {
                 expr: Box::new(a),
                 lsb: k,
                 width: w - k,
             }),
             width: w,
-        }
+        })
     } else {
         if amount == 0 {
             return a;
@@ -3483,8 +2085,11 @@ fn lower_shift(
         return shift_const(a, width, k, left, arith);
     }
     let mut acc = a;
-    for i in 0..amount_width.min(127).max(1) {
-        let amt = if i >= 64 { u128::MAX } else { 1u128 << i };
+    // Every higher bit saturates the shift. Folding them into one guard
+    // also avoids exponentially cloning sign-fill trees for wide amounts.
+    let stages = width.max(1).ilog2() + u32::from(!width.is_power_of_two());
+    for i in 0..amount_width.min(stages) {
+        let amt = 1u128 << i;
         let shifted = shift_const(acc.clone(), width, amt, left, arith);
         let bit = Expr::Slice {
             expr: Box::new(amount.clone()),
@@ -3493,32 +2098,27 @@ fn lower_shift(
         };
         acc = mux(bit, shifted, acc);
     }
+    if amount_width > stages {
+        let high = amount.slice(stages, amount_width - stages);
+        let large = high.ne_expr(lit_u(0, amount_width - stages));
+        let saturated = shift_const(acc.clone(), width, width.into(), left, arith);
+        acc = mux(large, saturated, acc);
+    }
     acc
 }
 
-/// Lower the two operands of a width-matching binary op (arithmetic, bitwise,
-/// comparison), coercing each to their common self-determined width. This makes
-/// e.g. `a[7:0] + 1` (an unsized 32-bit literal) build a width-consistent tree;
-/// for already-matched widths the coercions are no-ops.
-fn lower_binary_operands(
-    lhs: &SvExpr,
-    rhs: &SvExpr,
+/// At an assignment the destination widens the calculation, but the RHS
+/// determines signedness. Only truncate/cast to the destination after evaluation.
+fn lower_assignment(
+    expr: &SvExpr,
+    dst: BitType,
     symbols: &Symbols,
     consts: &HashMap<String, u128>,
-) -> Result<(Expr, Expr), ErrorReport> {
-    let lt = sv_expr_type(lhs, symbols, consts)?;
-    let rt = sv_expr_type(rhs, symbols, consts)?;
-    let cw = lt.width.max(rt.width).max(1);
-    let signedness = if lt.is_signed() && rt.is_signed() {
-        Signedness::Signed
-    } else {
-        Signedness::Unsigned
-    };
-    let ct = BitType::new(cw, signedness);
-    Ok((
-        coerce_expr_to_type(lower_expr(lhs, symbols, consts)?, lt, ct),
-        coerce_expr_to_type(lower_expr(rhs, symbols, consts)?, rt, ct),
-    ))
+) -> Result<Expr, ErrorReport> {
+    let mut ty = sv_expr_type(expr, symbols, consts)?;
+    ty.width = ty.width.max(dst.width);
+    let value = lower_sized_expr(expr, ty, symbols, consts)?;
+    Ok(coerce_expr_to_type(value, ty, dst))
 }
 
 fn lower_expr(
@@ -3526,7 +2126,35 @@ fn lower_expr(
     symbols: &Symbols,
     consts: &HashMap<String, u128>,
 ) -> Result<Expr, ErrorReport> {
-    Ok(match expr {
+    let ty = sv_expr_type(expr, symbols, consts)?;
+    lower_sized_expr(expr, ty, symbols, consts)
+}
+
+/// Reductions and predicates first evaluate their operand in its own type.
+/// Cast only the resulting bits, so signed arithmetic shifts stay arithmetic.
+fn lower_unsigned_bits(
+    expr: &SvExpr,
+    symbols: &Symbols,
+    consts: &HashMap<String, u128>,
+) -> Result<Expr, ErrorReport> {
+    let value = lower_expr(expr, symbols, consts)?;
+    Ok(if sv_expr_is_signed(expr, symbols) { as_uint(value) } else { value })
+}
+
+/// Propagate a common type through context-determined operators. Concat
+/// elements, casts, conditions and shift counts start their own contexts.
+fn lower_sized_expr(
+    expr: &SvExpr,
+    ty: BitType,
+    symbols: &Symbols,
+    consts: &HashMap<String, u128>,
+) -> Result<Expr, ErrorReport> {
+    let sized = |e| lower_sized_expr(e, ty, symbols, consts);
+    let value = match expr {
+        SvExpr::Fill(one) => {
+            let bits = if *one { mask_all_ones(ty.width) } else { 0 };
+            return Ok(lit_u(bits, ty.width));
+        }
         SvExpr::Ident(name) => {
             if let Some(symbol) = symbols.get(name) {
                 symbol.signal.value()
@@ -3549,115 +2177,82 @@ fn lower_expr(
             signed,
         } => {
             if *signed {
-                rrtl_core::lit_s(*value as i128, *width)
+                rrtl_core::lit_s(signed_const_bits(*value, *width), *width)
             } else {
                 // Verilog truncates an unsigned literal to its declared width.
                 lit_u(*value & value_mask(*width), *width)
             }
         }
-        SvExpr::Unary { op, expr } => {
-            let inner = lower_expr(expr, symbols, consts)?;
-            match op {
-                // `!x` == (x == 0), compared at x's width → 1-bit result.
-                SvUnaryOp::Not => {
-                    let w = sv_expr_width(expr, symbols, consts)?.unwrap_or(1);
-                    inner.eq_expr(lit_u(0, w))
-                }
-                SvUnaryOp::BitNot => !inner,
-                SvUnaryOp::Neg => {
-                    let w = sv_expr_width(expr, symbols, consts)?.unwrap_or(32).max(1);
-                    lit_u(0, w) - inner
-                }
-                SvUnaryOp::RedAnd | SvUnaryOp::RedOr | SvUnaryOp::RedXor => {
-                    let w = sv_expr_width(expr, symbols, consts)?.unwrap_or(1);
-                    lower_reduction(op, inner, w)
-                }
+        SvExpr::Unary { op, expr } => match op {
+            SvUnaryOp::BitNot => return Ok(!sized(expr)?),
+            SvUnaryOp::Neg => {
+                let zero = Expr::Lit { value: 0, ty };
+                return Ok(zero - sized(expr)?);
             }
-        }
+            SvUnaryOp::Not => !lower_cond(expr, symbols, consts)?,
+            SvUnaryOp::RedAnd | SvUnaryOp::RedOr | SvUnaryOp::RedXor => {
+                let w = sv_expr_width(expr, symbols, consts)?.unwrap_or(1);
+                let inner = lower_unsigned_bits(expr, symbols, consts)?;
+                lower_reduction(op, inner, w)
+            }
+        },
         SvExpr::Binary { op, lhs, rhs } => {
-            // Shifts need the left operand's width and signedness (and a constant
-            // amount if available), captured before the operands are lowered.
-            let shift_meta = if matches!(op, SvBinaryOp::Shl | SvBinaryOp::Shr | SvBinaryOp::Ashr) {
-                Some((
-                    sv_expr_width(lhs, symbols, consts)?.unwrap_or(32).max(1),
-                    sv_expr_is_signed(lhs, symbols),
-                    const_eval(rhs, consts).ok(),
-                    sv_expr_width(rhs, symbols, consts)?.unwrap_or(32),
-                ))
-            } else {
-                None
-            };
+            use SvBinaryOp::*;
             match op {
-                // Shifts: left operand keeps its width; the amount is self-
-                // determined and not coerced.
-                SvBinaryOp::Shl | SvBinaryOp::Shr | SvBinaryOp::Ashr => {
-                    let lhs = lower_expr(lhs, symbols, consts)?;
-                    let rhs = lower_expr(rhs, symbols, consts)?;
-                    let (w, signed, k, rhs_w) = shift_meta.unwrap();
-                    let (left, arith) = match op {
-                        SvBinaryOp::Shl => (true, false),
-                        SvBinaryOp::Shr => (false, false),
-                        _ => (false, signed),
-                    };
-                    lower_shift(lhs, w, rhs, k, rhs_w, left, arith)
+                Shl | Shr | Ashr => {
+                    let lhs = sized(lhs)?;
+                    let amount = lower_expr(rhs, symbols, consts)?;
+                    let shifted = lower_shift(
+                        if ty.is_signed() { as_uint(lhs) } else { lhs },
+                        ty.width,
+                        amount,
+                        const_eval(rhs, consts).ok(),
+                        sv_expr_width(rhs, symbols, consts)?.unwrap_or(32),
+                        *op == Shl,
+                        *op == Ashr && ty.is_signed(),
+                    );
+                    return Ok(if ty.is_signed() { as_sint(shifted) } else { shifted });
                 }
-                // Logical && / ||: reduce each operand to 1 bit (`!= 0`), then
-                // combine — result is 1 bit (not bitwise at the operand width).
-                SvBinaryOp::LogAnd => {
-                    lower_cond(lhs, symbols, consts)? & lower_cond(rhs, symbols, consts)?
-                }
-                SvBinaryOp::LogOr => {
-                    lower_cond(lhs, symbols, consts)? | lower_cond(rhs, symbols, consts)?
-                }
-                // The IR has no divide; these are only valid in constant contexts
-                // (which are folded before lowering).
-                SvBinaryOp::Div | SvBinaryOp::Mod | SvBinaryOp::Pow => {
+                LogAnd => lower_cond(lhs, symbols, consts)? & lower_cond(rhs, symbols, consts)?,
+                LogOr => lower_cond(lhs, symbols, consts)? | lower_cond(rhs, symbols, consts)?,
+                Div | Mod | Pow => {
                     return Err(err(
                         "E_SV_EXPR",
                         "division, modulo, and exponentiation are only supported in constant expressions",
                     ));
                 }
-                // Width-matching ops: coerce operands to their common width.
-                _ => {
-                    let (lhs, rhs) = lower_binary_operands(lhs, rhs, symbols, consts)?;
+                Add => return Ok(sized(lhs)? + sized(rhs)?),
+                Sub => return Ok(sized(lhs)? - sized(rhs)?),
+                Mul => return Ok(sized(lhs)? * sized(rhs)?),
+                And => return Ok(sized(lhs)? & sized(rhs)?),
+                Or => return Ok(sized(lhs)? | sized(rhs)?),
+                Xor => return Ok(sized(lhs)? ^ sized(rhs)?),
+                Eq | Ne | Lt | Le | Gt | Ge => {
+                    // A comparison determines its operand type independently
+                    // of the one-bit unsigned result and its destination.
+                    let lt = sv_expr_type(lhs, symbols, consts)?;
+                    let rt = sv_expr_type(rhs, symbols, consts)?;
+                    let common = common_operand_type(lt, rt);
+                    let lhs = lower_sized_expr(lhs, common, symbols, consts)?;
+                    let rhs = lower_sized_expr(rhs, common, symbols, consts)?;
                     match op {
-                        SvBinaryOp::Add => lhs + rhs,
-                        SvBinaryOp::Sub => lhs - rhs,
-                        SvBinaryOp::Mul => lhs * rhs,
-                        SvBinaryOp::And => lhs & rhs,
-                        SvBinaryOp::Or => lhs | rhs,
-                        SvBinaryOp::Xor => lhs ^ rhs,
-                        SvBinaryOp::Eq => lhs.eq_expr(rhs),
-                        SvBinaryOp::Ne => lhs.ne_expr(rhs),
-                        SvBinaryOp::Lt => lhs.lt_expr(rhs),
-                        SvBinaryOp::Le => lhs.clone().lt_expr(rhs.clone()) | lhs.eq_expr(rhs),
-                        SvBinaryOp::Gt => rhs.lt_expr(lhs),
-                        SvBinaryOp::Ge => rhs.clone().lt_expr(lhs.clone()) | lhs.eq_expr(rhs),
-                        _ => unreachable!("non-width-matching op in coercion branch"),
+                        Eq => lhs.eq_expr(rhs),
+                        Ne => lhs.ne_expr(rhs),
+                        Lt => lhs.lt_expr(rhs),
+                        Le => !rhs.lt_expr(lhs),
+                        Gt => rhs.lt_expr(lhs),
+                        Ge => !lhs.lt_expr(rhs),
+                        _ => unreachable!(),
                     }
                 }
             }
         }
-        SvExpr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            // Both arms widen to their common (self-determined) width.
-            let tt = sv_expr_type(then_expr, symbols, consts)?;
-            let et = sv_expr_type(else_expr, symbols, consts)?;
-            let cw = tt.width.max(et.width).max(1);
-            let signedness = if tt.is_signed() && et.is_signed() {
-                Signedness::Signed
-            } else {
-                Signedness::Unsigned
-            };
-            let ct = BitType::new(cw, signedness);
-            mux(
+        SvExpr::Ternary { cond, then_expr, else_expr } => {
+            return Ok(mux(
                 lower_cond(cond, symbols, consts)?,
-                coerce_expr_to_type(lower_expr(then_expr, symbols, consts)?, tt, ct),
-                coerce_expr_to_type(lower_expr(else_expr, symbols, consts)?, et, ct),
-            )
+                sized(then_expr)?,
+                sized(else_expr)?,
+            ));
         }
         SvExpr::Concat(parts) => concat(
             parts
@@ -3672,6 +2267,7 @@ fn lower_expr(
             let expr = lower_concat_part(expr, symbols, consts)?;
             concat(std::iter::repeat_n(expr, *count as usize).collect::<Vec<_>>())
         }
+        SvExpr::Resize { ty, expr } => lower_assignment(expr, sv_type_to_rrtl(*ty), symbols, consts)?,
         SvExpr::Cast { signed, expr } => {
             let expr = lower_expr(expr, symbols, consts)?;
             if *signed {
@@ -3721,7 +2317,8 @@ fn lower_expr(
                     if let Some(sym) = symbols.get(name).filter(|s| s.is_memory && s.mem_inner > 0) {
                         let (msig, aw, d2) = (sym.signal, sym.mem_addr_width, sym.mem_inner);
                         let flat = flat_2d_addr(i, index, d2);
-                        return Ok(mem_read(msig, lower_mem_index(&flat, aw, symbols, consts)?));
+                        let read = mem_read(msig, lower_mem_index(&flat, aw, symbols, consts)?);
+                        return Ok(coerce_operand(read, sym.ty, ty));
                     }
                 }
             }
@@ -3751,7 +2348,18 @@ fn lower_expr(
             }
             }
         }
-    })
+    };
+    Ok(coerce_operand(value, sv_expr_type(expr, symbols, consts)?, ty))
+}
+
+// Mixed arithmetic converts signed operands to unsigned *before* widening.
+// A standalone signed assignment, by contrast, sign-extends the RHS.
+fn coerce_operand(value: Expr, from: BitType, to: BitType) -> Expr {
+    if from.is_signed() && !to.is_signed() {
+        coerce_expr_to_type(as_uint(value), uint(from.width), to)
+    } else {
+        coerce_expr_to_type(value, from, to)
+    }
 }
 
 /// Row-major flatten of a 2-D unpacked access `[i][j]` into a 1-D address `i*D2+j`.
@@ -3812,6 +2420,8 @@ fn sv_expr_width(
             .or_else(|| consts.get(name).map(|v| (128 - v.leading_zeros() as Width).max(32)))
             .or(Some(32)),
         SvExpr::Lit { width, .. } => Some(*width),
+        SvExpr::Fill(_) => Some(1),
+        SvExpr::Resize { ty, .. } => Some(ty.width),
         SvExpr::Unary {
             op:
                 SvUnaryOp::RedAnd
@@ -3828,6 +2438,8 @@ fn sv_expr_width(
             SvBinaryOp::Add
             | SvBinaryOp::Sub
             | SvBinaryOp::Mul
+            | SvBinaryOp::Div
+            | SvBinaryOp::Mod
             | SvBinaryOp::And
             | SvBinaryOp::Or
             | SvBinaryOp::Xor => {
@@ -3864,20 +2476,25 @@ fn sv_expr_width(
             }
         }
         SvExpr::Concat(parts) => {
-            let mut width = 0;
+            let mut width: Width = 0;
             for part in parts {
                 let Some(part_width) = sv_expr_width(part, symbols, consts)? else {
                     return Ok(None);
                 };
-                width += part_width;
+                width = width.checked_add(part_width)
+                    .ok_or_else(|| err("E_SV_CONCAT", "concatenation width exceeds range"))?;
             }
             Some(width)
         }
         SvExpr::Repeat { count, expr } => {
-            sv_expr_width(expr, symbols, consts)?.map(|width| width * *count)
+            sv_expr_width(expr, symbols, consts)?
+                .map(|w| w.checked_mul(*count).ok_or_else(|| err("E_SV_REPEAT", "repeat width exceeds range")))
+                .transpose()?
         }
-        SvExpr::Index { .. } | SvExpr::Bracket { .. } | SvExpr::Call { .. } => Some(1),
-        SvExpr::Slice { msb, lsb, .. } => Some(msb - lsb + 1),
+        SvExpr::Bracket { expr, .. } => Some(bracket_type(expr, symbols).width),
+        SvExpr::Index { .. } | SvExpr::Call { .. } => Some(1),
+        SvExpr::Slice { msb, lsb, .. } => Some(msb.checked_sub(*lsb).and_then(|w| w.checked_add(1))
+            .ok_or_else(|| err("E_SV_SLICE", "invalid part-select width"))?),
         SvExpr::MemRead { name, .. } => symbols.get(name).map(|symbol| symbol.ty.width),
     })
 }
@@ -3896,25 +2513,40 @@ fn sv_expr_type(
     Ok(BitType::new(width, signedness))
 }
 
+// A bracket can select a packed bit or an unpacked memory word.
+fn bracket_type(base: &SvExpr, symbols: &Symbols) -> BitType {
+    let memory = match base {
+        SvExpr::Ident(name) => symbols.get(name).filter(|s| s.is_memory),
+        SvExpr::Bracket { expr, .. } => match expr.as_ref() {
+            SvExpr::Ident(name) => symbols.get(name).filter(|s| s.is_memory && s.mem_inner > 0),
+            _ => None,
+        },
+        _ => None,
+    };
+    memory.map_or(uint(1), |s| s.ty)
+}
+
 fn sv_expr_is_signed(expr: &SvExpr, symbols: &Symbols) -> bool {
+    use SvBinaryOp::*;
+    let signed = |e| sv_expr_is_signed(e, symbols);
     match expr {
-        SvExpr::Ident(name) => symbols
-            .get(name)
-            .is_some_and(|symbol| symbol.ty.is_signed()),
-        SvExpr::Lit { signed, .. } => *signed,
-        SvExpr::Unary {
-            op: SvUnaryOp::RedAnd | SvUnaryOp::RedOr | SvUnaryOp::RedXor,
-            ..
-        } => false,
-        SvExpr::Unary { expr, .. } => sv_expr_is_signed(expr, symbols),
-        SvExpr::Cast { signed, .. } => *signed,
-        SvExpr::Binary { lhs, .. } => sv_expr_is_signed(lhs, symbols),
-        SvExpr::Ternary { then_expr, .. } => sv_expr_is_signed(then_expr, symbols),
-        SvExpr::Concat(_) | SvExpr::Repeat { .. } => false,
-        SvExpr::Index { .. } | SvExpr::Slice { .. } | SvExpr::Bracket { .. } | SvExpr::Call { .. } => false,
-        SvExpr::MemRead { name, .. } => symbols
-            .get(name)
-            .is_some_and(|symbol| symbol.ty.is_signed()),
+        SvExpr::Ident(name) | SvExpr::MemRead { name, .. } => {
+            symbols.get(name).is_some_and(|symbol| symbol.ty.is_signed())
+        }
+        SvExpr::Lit { signed, .. } | SvExpr::Cast { signed, .. } => *signed,
+        SvExpr::Resize { ty, .. } => ty.signed,
+        SvExpr::Unary { op, expr } => {
+            matches!(op, SvUnaryOp::BitNot | SvUnaryOp::Neg) && signed(expr)
+        }
+        SvExpr::Binary { op, lhs, rhs } => match op {
+            Eq | Ne | Lt | Le | Gt | Ge | LogAnd | LogOr => false,
+            Shl | Shr | Ashr | Pow => signed(lhs),
+            _ => signed(lhs) && signed(rhs),
+        },
+        SvExpr::Ternary { then_expr, else_expr, .. } => signed(then_expr) && signed(else_expr),
+        SvExpr::Bracket { expr, .. } => bracket_type(expr, symbols).is_signed(),
+        SvExpr::Concat(_) | SvExpr::Repeat { .. } | SvExpr::Fill(_)
+        | SvExpr::Index { .. } | SvExpr::Slice { .. } | SvExpr::Call { .. } => false,
     }
 }
 
@@ -3971,13 +2603,8 @@ fn signed_const_bits(bits: u128, width: Width) -> i128 {
     if width >= 128 {
         return bits as i128;
     }
-    let bits = bits & value_mask(width);
-    let sign_bit = 1u128 << (width - 1);
-    if bits & sign_bit == 0 {
-        bits as i128
-    } else {
-        (bits as i128) - (1i128 << width)
-    }
+    let shift = 128 - width;
+    ((bits << shift) as i128) >> shift
 }
 
 fn lower_lvalue_assignment_expr(
@@ -3989,27 +2616,16 @@ fn lower_lvalue_assignment_expr(
     consts: &HashMap<String, u128>,
 ) -> Result<Expr, ErrorReport> {
     if matches!(dst, SvLvalue::Signal(_)) {
-        return lower_expr_for_signal(expr, signal, symbols, consts);
+        let ty = symbols
+            .by_signal
+            .get(&signal)
+            .copied()
+            .ok_or_else(|| err("E_SV_LVALUE", "unknown assignment target"))?;
+        return lower_assignment(expr, ty, symbols, consts);
     }
-    let value = lower_expr(expr, symbols, consts)?;
-    let value_width = sv_expr_width(expr, symbols, consts)?;
-    lower_lvalue_assignment_value(dst, value, value_width, base, signal, symbols, consts)
-}
-
-fn lower_expr_for_signal(
-    expr: &SvExpr,
-    dst: Signal,
-    symbols: &Symbols,
-    consts: &HashMap<String, u128>,
-) -> Result<Expr, ErrorReport> {
-    let value = lower_expr(expr, symbols, consts)?;
-    let expr_ty = sv_expr_type(expr, symbols, consts)?;
-    let dst_ty = symbols
-        .by_signal
-        .get(&dst)
-        .copied()
-        .ok_or_else(|| err("E_SV_LVALUE", "unknown assignment target"))?;
-    Ok(coerce_expr_to_type(value, expr_ty, dst_ty))
+    let width = lvalue_width(dst, symbols, consts)?;
+    let value = lower_assignment(expr, uint(width), symbols, consts)?;
+    lower_lvalue_assignment_value(dst, value, Some(width), base, signal, symbols, consts)
 }
 
 fn lower_lvalue_assignment_value(
@@ -4028,12 +2644,8 @@ fn lower_lvalue_assignment_value(
             splice_lvalue_expr(base, signal, index, 1, value, value_width, symbols)
         }
         SvLvalue::Slice { msb, lsb, .. } => {
-            let msb = const_index(msb, consts, "E_SV_LVALUE")?;
-            let lsb = const_index(lsb, consts, "E_SV_LVALUE")?;
-            if msb < lsb {
-                return Err(err("E_SV_LVALUE", "part-select msb must be >= lsb"));
-            }
-            splice_lvalue_expr(base, signal, lsb, msb - lsb + 1, value, value_width, symbols)
+            let (lo, width) = lvalue_slice(msb, lsb, symbols.by_signal[&signal].width, consts)?;
+            splice_lvalue_expr(base, signal, lo, width, value, value_width, symbols)
         }
         SvLvalue::Memory { .. } | SvLvalue::Memory2D { .. } => Err(err(
             "E_SV_LVALUE",
@@ -4056,7 +2668,7 @@ fn splice_lvalue_expr(
         .get(&signal)
         .map(|ty| ty.width)
         .ok_or_else(|| err("E_SV_LVALUE", "unknown lvalue signal"))?;
-    if width == 0 || lsb + width > signal_width {
+    if width == 0 || width > signal_width || lsb > signal_width - width {
         return Err(err("E_SV_LVALUE", "selected lvalue exceeds signal width"));
     }
     // Resize the RHS to exactly the selected width. When the RHS's actual width
@@ -4174,14 +2786,14 @@ fn lower_initial_assign(
             return lower_readmem(*hex, file, mem, symbols, builder);
         }
     };
-    let value = const_value(expr, consts)?;
+    let value = |ty| const_assignment(expr, ty, consts);
     match dst {
         SvLvalue::Signal(name) => {
             let symbol = symbols
                 .get(name)
                 .filter(|symbol| !symbol.is_memory)
                 .ok_or_else(|| err("E_SV_INITIAL", format!("unknown initial target `{name}`")))?;
-            initial_state.set(symbol.signal, value);
+            initial_state.set(symbol.signal, value(symbol.ty)?);
             Ok(())
         }
         SvLvalue::Memory { name, addr } => {
@@ -4192,7 +2804,7 @@ fn lower_initial_assign(
             let addr = const_eval(addr, consts)?;
             let addr = usize::try_from(addr)
                 .map_err(|_| err("E_SV_INITIAL", "initial memory address exceeds usize range"))?;
-            builder.mem_init(symbol.signal, addr, value);
+            builder.mem_init(symbol.signal, addr, value(symbol.ty)?);
             Ok(())
         }
         SvLvalue::Memory2D { name, outer, inner } => {
@@ -4204,7 +2816,7 @@ fn lower_initial_assign(
             let flat = const_eval(outer, consts)? * d2 + const_eval(inner, consts)?;
             let addr = usize::try_from(flat)
                 .map_err(|_| err("E_SV_INITIAL", "initial memory address exceeds usize range"))?;
-            builder.mem_init(symbol.signal, addr, value);
+            builder.mem_init(symbol.signal, addr, value(symbol.ty)?);
             Ok(())
         }
         SvLvalue::Bit { name, index } => {
@@ -4216,12 +2828,12 @@ fn lower_initial_assign(
                 let addr = usize::try_from(addr).map_err(|_| {
                     err("E_SV_INITIAL", "initial memory address exceeds usize range")
                 })?;
-                builder.mem_init(symbol.signal, addr, value);
+                builder.mem_init(symbol.signal, addr, value(symbol.ty)?);
             } else {
                 let index = const_index(index, consts, "E_SV_LVALUE")?;
                 let base = initial_state.get(symbol.signal);
-                let value = splice_initial_value(base, symbol.ty.width, index, 1, value)?;
-                initial_state.set(symbol.signal, value);
+                let value = splice_initial_value(base, symbol.ty.width, index, 1, value(uint(1))?)?;
+                initial_state.set(symbol.signal, coerce_const_to_type(value as u128, symbol.ty, symbol.ty));
             }
             Ok(())
         }
@@ -4230,14 +2842,10 @@ fn lower_initial_assign(
                 .get(name)
                 .filter(|symbol| !symbol.is_memory)
                 .ok_or_else(|| err("E_SV_INITIAL", format!("unknown initial target `{name}`")))?;
-            let msb = const_index(msb, consts, "E_SV_LVALUE")?;
-            let lsb = const_index(lsb, consts, "E_SV_LVALUE")?;
-            if msb < lsb {
-                return Err(err("E_SV_LVALUE", "part-select msb must be >= lsb"));
-            }
+            let (lo, width) = lvalue_slice(msb, lsb, symbol.ty.width, consts)?;
             let base = initial_state.get(symbol.signal);
-            let value = splice_initial_value(base, symbol.ty.width, lsb, msb - lsb + 1, value)?;
-            initial_state.set(symbol.signal, value);
+            let value = splice_initial_value(base, symbol.ty.width, lo, width, value(uint(width))?)?;
+            initial_state.set(symbol.signal, coerce_const_to_type(value as u128, symbol.ty, symbol.ty));
             Ok(())
         }
     }
@@ -4344,9 +2952,7 @@ fn const_lvalue_assignment_value(
                 .get(name)
                 .filter(|symbol| !symbol.is_memory)
                 .ok_or_else(|| err("E_SV_RESET", format!("unknown reset target `{name}`")))?;
-            let value = const_eval(expr, consts)?;
-            let expr_ty = sv_expr_type(expr, symbols, consts)?;
-            Ok(coerce_const_to_type(value, expr_ty, symbol.ty))
+            const_assignment(expr, symbol.ty, consts)
         }
         SvLvalue::Bit { name, index } => {
             let index = const_index(index, consts, "E_SV_RESET")?;
@@ -4357,11 +2963,9 @@ fn const_lvalue_assignment_value(
             if index >= symbol.ty.width {
                 return Err(err("E_SV_RESET", "reset bit-select exceeds signal width"));
             }
-            let bit = const_eval(expr, consts)? & 1;
-            let mask = 1i128
-                .checked_shl(index)
-                .ok_or_else(|| err("E_SV_RESET", "reset bit-select exceeds i128 range"))?;
-            Ok((current & !mask) | ((bit as i128) << index))
+            let bit = const_assignment(expr, uint(1), consts)?;
+            let bits = splice_initial_value(current, symbol.ty.width, index, 1, bit)?;
+            Ok(coerce_const_to_type(bits as u128, symbol.ty, symbol.ty))
         }
         SvLvalue::Slice { name, msb, lsb } => {
             let msb = const_index(msb, consts, "E_SV_RESET")?;
@@ -4377,15 +2981,9 @@ fn const_lvalue_assignment_value(
                 return Err(err("E_SV_RESET", "reset part-select exceeds signal width"));
             }
             let width = msb - lsb + 1;
-            if width >= 128 {
-                return Err(err(
-                    "E_SV_RESET",
-                    "reset part-selects wider than 127 bits are not supported",
-                ));
-            }
-            let mask = ((1i128 << width) - 1) << lsb;
-            let value = (const_eval(expr, consts)? as i128) & ((1i128 << width) - 1);
-            Ok((current & !mask) | (value << lsb))
+            let value = const_assignment(expr, uint(width), consts)?;
+            let bits = splice_initial_value(current, symbol.ty.width, lsb, width, value)?;
+            Ok(coerce_const_to_type(bits as u128, symbol.ty, symbol.ty))
         }
         SvLvalue::Memory { .. } | SvLvalue::Memory2D { .. } => Err(err(
             "E_SV_RESET",
@@ -4467,7 +3065,12 @@ fn const_eval_i128(
             format!("{context} must be a supported constant expression"),
         )
     })?;
-    i128::try_from(value).map_err(|_| err("E_SV_FOR", format!("{context} exceeds i128 range")))
+    let ty = const_type(expr, consts)?;
+    if ty.is_signed() {
+        Ok(signed_const_bits(value, ty.width))
+    } else {
+        i128::try_from(value).map_err(|_| err("E_SV_FOR", format!("{context} exceeds i128 range")))
+    }
 }
 
 fn for_condition_holds(current: i128, cmp: SvForCmp, bound: i128) -> bool {
@@ -4479,102 +3082,143 @@ fn for_condition_holds(current: i128, cmp: SvForCmp, bound: i128) -> bool {
     }
 }
 
-fn const_value(expr: &SvExpr, consts: &HashMap<String, u128>) -> Result<i128, ErrorReport> {
-    const_eval(expr, consts).map(|value| value as i128)
+pub(crate) fn const_type(expr: &SvExpr, consts: &HashMap<String, u128>) -> Result<BitType, ErrorReport> {
+    sv_expr_type(expr, &Symbols::default(), consts)
+}
+
+fn const_assignment(
+    expr: &SvExpr,
+    dst: BitType,
+    consts: &HashMap<String, u128>,
+) -> Result<i128, ErrorReport> {
+    let mut ty = const_type(expr, consts)?;
+    ty.width = ty.width.max(dst.width);
+    Ok(coerce_const_to_type(const_eval_sized(expr, ty, consts)?, ty, dst))
 }
 
 pub(crate) fn const_eval(expr: &SvExpr, consts: &HashMap<String, u128>) -> Result<u128, ErrorReport> {
-    match expr {
-        SvExpr::Ident(name) => consts
-            .get(name)
-            .copied()
-            .ok_or_else(|| err("E_SV_CONST", format!("unknown constant `{name}`"))),
-        SvExpr::Lit { value, .. } => Ok(*value),
-        SvExpr::Unary { op, expr } => {
-            let value = const_eval(expr, consts)?;
-            Ok(match op {
-                SvUnaryOp::Not => u128::from(value == 0),
-                SvUnaryOp::BitNot => !value,
-                SvUnaryOp::Neg => value.wrapping_neg(),
-                SvUnaryOp::RedOr => u128::from(value != 0),
-                SvUnaryOp::RedXor => (value.count_ones() & 1) as u128,
-                SvUnaryOp::RedAnd => {
-                    return Err(err(
-                        "E_SV_CONST",
-                        "reduction-and in a constant expression requires a known width",
-                    ))
+    const_eval_sized(expr, const_type(expr, consts)?, consts)
+}
+
+/// Evaluate elaboration-time expressions with the same width and signedness
+/// rules as lower_sized_expr. In particular a reduction, comparison or concat
+/// element is self-determined, while an assignment can widen an adder.
+fn const_eval_sized(
+    expr: &SvExpr,
+    ty: BitType,
+    consts: &HashMap<String, u128>,
+) -> Result<u128, ErrorReport> {
+    use SvBinaryOp::*;
+    let sized = |e| const_eval_sized(e, ty, consts);
+    let mask = value_mask(ty.width);
+    let bits = match expr {
+        SvExpr::Fill(one) => if *one { mask } else { 0 },
+        SvExpr::Unary { op, expr } => match op {
+            SvUnaryOp::BitNot => !sized(expr)?,
+            SvUnaryOp::Neg => sized(expr)?.wrapping_neg(),
+            SvUnaryOp::Not => u128::from(const_eval(expr, consts)? == 0),
+            SvUnaryOp::RedOr => u128::from(const_eval(expr, consts)? != 0),
+            SvUnaryOp::RedXor => (const_eval(expr, consts)?.count_ones() & 1) as u128,
+            SvUnaryOp::RedAnd => {
+                let w = const_expr_width(expr, consts)?;
+                u128::from(const_eval(expr, consts)? == value_mask(w))
+            }
+        },
+        SvExpr::Binary { op, lhs, rhs } => match op {
+            LogAnd | LogOr => {
+                let a = const_eval(lhs, consts)? != 0;
+                let b = const_eval(rhs, consts)? != 0;
+                u128::from(if *op == LogAnd { a && b } else { a || b })
+            }
+            Eq | Ne | Lt | Le | Gt | Ge => {
+                let common = common_operand_type(const_type(lhs, consts)?, const_type(rhs, consts)?);
+                let a = const_eval_sized(lhs, common, consts)?;
+                let b = const_eval_sized(rhs, common, consts)?;
+                let order = if common.is_signed() {
+                    signed_const_bits(a, common.width).cmp(&signed_const_bits(b, common.width))
+                } else {
+                    a.cmp(&b)
+                };
+                u128::from(match op {
+                    Eq => order.is_eq(),
+                    Ne => !order.is_eq(),
+                    Lt => order.is_lt(),
+                    Le => order.is_le(),
+                    Gt => order.is_gt(),
+                    Ge => order.is_ge(),
+                    _ => unreachable!(),
+                })
+            }
+            Shl | Shr | Ashr => {
+                let a = sized(lhs)?;
+                // Shift counts never wrap modulo the host word size.
+                let count = const_eval(rhs, consts)?.min(128) as u32;
+                if *op == Ashr && ty.is_signed() {
+                    (signed_const_bits(a, ty.width) >> count.min(127)) as u128
+                } else if *op == Shl {
+                    a.checked_shl(count).unwrap_or(0)
+                } else {
+                    a.checked_shr(count).unwrap_or(0)
                 }
-            })
+            }
+            Pow => sized(lhs)?.wrapping_pow(const_eval(rhs, consts)? as u32),
+            Add => sized(lhs)?.wrapping_add(sized(rhs)?),
+            Sub => sized(lhs)?.wrapping_sub(sized(rhs)?),
+            Mul => sized(lhs)?.wrapping_mul(sized(rhs)?),
+            And => sized(lhs)? & sized(rhs)?,
+            Or => sized(lhs)? | sized(rhs)?,
+            Xor => sized(lhs)? ^ sized(rhs)?,
+            Div | Mod => {
+                let (a, b) = (sized(lhs)?, sized(rhs)?);
+                if b == 0 {
+                    let operation = if *op == Div { "division" } else { "modulo" };
+                    return Err(err("E_SV_CONST", format!("{operation} by zero in constant expression")));
+                }
+                if ty.is_signed() {
+                    let a = signed_const_bits(a, ty.width);
+                    let b = signed_const_bits(b, ty.width);
+                    (if *op == Div { a.wrapping_div(b) } else { a.wrapping_rem(b) }) as u128
+                } else if *op == Div {
+                    a / b
+                } else {
+                    a % b
+                }
+            }
+        },
+        SvExpr::Ternary { cond, then_expr, else_expr } => {
+            sized(if const_eval(cond, consts)? != 0 { then_expr } else { else_expr })?
         }
-        SvExpr::Binary { op, lhs, rhs } => {
-            let lhs = const_eval(lhs, consts)?;
-            let rhs = const_eval(rhs, consts)?;
-            Ok(match op {
-                SvBinaryOp::Add => lhs.wrapping_add(rhs),
-                SvBinaryOp::Sub => lhs.wrapping_sub(rhs),
-                SvBinaryOp::Mul => lhs.wrapping_mul(rhs),
-                SvBinaryOp::Div => {
-                    if rhs == 0 {
-                        return Err(err("E_SV_CONST", "division by zero in constant expression"));
-                    }
-                    lhs / rhs
+        // Self-determined leaves extend after any mixed-sign conversion.
+        _ => {
+            let value = match expr {
+                SvExpr::Ident(name) => consts.get(name).copied()
+                    .ok_or_else(|| err("E_SV_CONST", format!("unknown constant {name}")))?,
+                SvExpr::Lit { value, .. } => *value,
+                SvExpr::Cast { expr, .. } => const_eval(expr, consts)?,
+                SvExpr::Resize { ty, expr } => const_assignment(expr, sv_type_to_rrtl(*ty), consts)? as u128,
+                SvExpr::Concat(parts) => const_eval_concat(parts, consts)?,
+                SvExpr::Repeat { count, expr } => const_eval_repeat(*count, expr, consts)?,
+                SvExpr::Index { expr, index } => const_eval_select(expr, *index, 1, consts)?,
+                SvExpr::Slice { expr, msb, lsb } => {
+                    let width = msb.checked_sub(*lsb).and_then(|w| w.checked_add(1))
+                        .ok_or_else(|| err("E_SV_CONST", "invalid constant part-select width"))?;
+                    const_eval_select(expr, *lsb, width, consts)?
                 }
-                SvBinaryOp::Mod => {
-                    if rhs == 0 {
-                        return Err(err("E_SV_CONST", "modulo by zero in constant expression"));
-                    }
-                    lhs % rhs
+                SvExpr::Bracket { expr, index } => {
+                    let index = const_index(index, consts, "E_SV_CONST")?;
+                    const_eval_select(expr, index, 1, consts)?
                 }
-                SvBinaryOp::Pow => lhs.wrapping_pow(rhs as u32),
-                SvBinaryOp::And | SvBinaryOp::LogAnd => lhs & rhs,
-                SvBinaryOp::Or | SvBinaryOp::LogOr => lhs | rhs,
-                SvBinaryOp::Xor => lhs ^ rhs,
-                SvBinaryOp::Eq => u128::from(lhs == rhs),
-                SvBinaryOp::Ne => u128::from(lhs != rhs),
-                SvBinaryOp::Lt => u128::from(lhs < rhs),
-                SvBinaryOp::Le => u128::from(lhs <= rhs),
-                SvBinaryOp::Gt => u128::from(lhs > rhs),
-                SvBinaryOp::Ge => u128::from(lhs >= rhs),
-                SvBinaryOp::Shl => lhs.wrapping_shl(rhs as u32),
-                SvBinaryOp::Shr | SvBinaryOp::Ashr => lhs.wrapping_shr(rhs as u32),
-            })
-        }
-        SvExpr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            if const_eval(cond, consts)? != 0 {
-                const_eval(then_expr, consts)
+                _ => return Err(err("E_SV_CONST", format!("unsupported constant expression {expr:?}"))),
+            };
+            let from = const_type(expr, consts)?;
+            if from.is_signed() && ty.is_signed() {
+                signed_const_bits(value, from.width) as u128
             } else {
-                const_eval(else_expr, consts)
+                value & value_mask(from.width)
             }
         }
-        SvExpr::Cast { expr, .. } => const_eval(expr, consts),
-        SvExpr::Concat(parts) => const_eval_concat(parts, consts),
-        SvExpr::Repeat { count, expr } => const_eval_repeat(*count, expr, consts),
-        SvExpr::Index { expr, index } => const_eval_select(expr, *index, 1, consts),
-        SvExpr::Slice { expr, msb, lsb } => {
-            if msb < lsb {
-                return Err(err("E_SV_CONST", "constant part-select msb must be >= lsb"));
-            }
-            const_eval_select(expr, *lsb, msb - lsb + 1, consts)
-        }
-        SvExpr::Bracket { expr, index } => {
-            let index = const_eval(index, consts)?;
-            let index = Width::try_from(index).map_err(|_| {
-                err(
-                    "E_SV_CONST",
-                    "constant bit-select index exceeds width range",
-                )
-            })?;
-            const_eval_select(expr, index, 1, consts)
-        }
-        _ => Err(err(
-            "E_SV_CONST",
-            format!("expression is not a supported constant: `{expr:?}`"),
-        )),
-    }
+    };
+    Ok(bits & mask)
 }
 
 fn const_eval_concat(
@@ -4681,36 +3325,7 @@ fn const_eval_select(
 }
 
 fn const_expr_width(expr: &SvExpr, consts: &HashMap<String, u128>) -> Result<Width, ErrorReport> {
-    match expr {
-        SvExpr::Ident(_) => Ok(32),
-        SvExpr::Lit { width, .. } => Ok(*width),
-        SvExpr::Unary { expr, .. } | SvExpr::Cast { expr, .. } => const_expr_width(expr, consts),
-        SvExpr::Binary { lhs, .. } => const_expr_width(lhs, consts),
-        SvExpr::Ternary { then_expr, .. } => const_expr_width(then_expr, consts),
-        SvExpr::Concat(parts) => {
-            let mut width: Width = 0;
-            for part in parts {
-                width = width
-                    .checked_add(const_expr_width(part, consts)?)
-                    .ok_or_else(|| err("E_SV_CONST", "constant concat width exceeds range"))?;
-            }
-            Ok(width)
-        }
-        SvExpr::Repeat { count, expr } => const_expr_width(expr, consts)?
-            .checked_mul(*count)
-            .ok_or_else(|| err("E_SV_CONST", "constant repeat width exceeds range")),
-        SvExpr::Index { .. } | SvExpr::Bracket { .. } | SvExpr::Call { .. } => Ok(1),
-        SvExpr::Slice { msb, lsb, .. } => {
-            if msb < lsb {
-                return Err(err("E_SV_CONST", "constant part-select msb must be >= lsb"));
-            }
-            Ok(msb - lsb + 1)
-        }
-        SvExpr::MemRead { .. } => Err(err(
-            "E_SV_CONST",
-            "memory reads are not supported constant expressions",
-        )),
-    }
+    Ok(const_type(expr, consts)?.width)
 }
 
 fn sv_type_to_rrtl(ty: SvType) -> BitType {
